@@ -39,6 +39,11 @@ jobs:
       APT_TOKEN: ${{ secrets.APT_REPO_TOKEN }}
       APT_GPG_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
     steps:
+      # Only for scripts/apt-publish.sh. workflow_run always runs the default
+      # branch's workflow, so this checks out main, not the release tag.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Run on a manual dispatch, or only when the Release workflow succeeded.
       - name: Publish to the APT repository
         if: >-
@@ -66,8 +71,8 @@ jobs:
           GNUPGHOME="$(mktemp -d)"; export GNUPGHOME; chmod 700 "$GNUPGHOME"
           printf '%s' "$APT_GPG_KEY" | base64 -d | gpg --batch --import
 
-          # Fetch the tag's .deb (explicit -R: this job has no checkout, so gh
-          # can't infer the repo from the cwd) and verify their build provenance.
+          # Fetch the tag's .deb (explicit -R: don't rely on gh inferring the
+          # repo from the checkout) and verify their build provenance.
           mkdir -p pkgs
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*.deb' -D pkgs
           for d in pkgs/*.deb; do
@@ -75,16 +80,9 @@ jobs:
           done
 
           # Add them to the reprepro archive and push the updated, signed repo.
+          # The script retries when context-commander, which shares the
+          # archive, pushed first (#374).
           git clone "https://x-access-token:${APT_TOKEN}@github.com/koduj-dev/apt.git" aptrepo
-          cd aptrepo
-          for d in ../pkgs/*.deb; do reprepro -b . includedeb stable "$d"; done
-          gpg --armor --export > key.asc # publish the public key for users
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          if git diff --cached --quiet; then
-            echo "apt repo already up to date for ${TAG}"
-            exit 0
-          fi
-          git commit -m "dockercmd ${TAG#v}"
-          git push
+          git -C aptrepo config user.name "github-actions[bot]"
+          git -C aptrepo config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          ./scripts/apt-publish.sh aptrepo "$TAG" pkgs/*.deb

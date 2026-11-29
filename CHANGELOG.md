@@ -4,6 +4,17 @@ All notable changes to Docker Commander are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project uses
 [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **APT publish no longer fails when context-commander releases at the same
+  time.** Both projects publish into the shared `koduj-dev/apt` repository. When
+  the other one pushed first, our push was refused and the new `.deb` packages
+  were missing from APT until someone re-ran the job. The publish now rebuilds
+  the archive on top of the other project's commit and retries, so both
+  packages end up in one signed index (#374).
+
 ## [1.7.4] — 2026-11-16
 
 ### Added
