@@ -12,9 +12,12 @@
 # resets to origin's tip and re-runs reprepro on top of it, so the index and
 # its signature cover both projects' packages.
 #
-# Retries only a refused push. Any other failure (reprepro, gpg, fetch) aborts
-# at once through set -e: the loop runs at the top level, not in a function
-# called from `if`, where bash would silently ignore set -e.
+# Retries only a push refused because origin moved meanwhile. A push that
+# fails while origin's tip is unchanged (no write access, a rejecting hook) is
+# not a race and fails at once with git's own error. Any other failure
+# (reprepro, gpg, fetch) aborts at once through set -e: the loop runs at the
+# top level, not in a function called from `if`, where bash would silently
+# ignore set -e.
 #
 # Env: APT_PUBLISH_ATTEMPTS (default 5), APT_PUBLISH_DELAY seconds (default
 # 15; attempt n waits n*delay).
@@ -38,6 +41,7 @@ for ((i = 1; ; i++)); do
   git fetch -q origin "$branch"
   git reset -q --hard "origin/$branch"
   git clean -qfdx
+  base=$(git rev-parse HEAD)
   for d in "${debs[@]}"; do reprepro -b . includedeb stable "$d"; done
   gpg --armor --export > key.asc # publish the public key for users
   git add -A
@@ -50,10 +54,15 @@ for ((i = 1; ; i++)); do
     echo "published ${tag} to the apt repo"
     exit 0
   fi
+  git fetch -q origin "$branch"
+  if [ "$(git rev-parse "origin/${branch}")" = "$base" ]; then
+    echo "push of ${tag} failed and origin/${branch} did not move: not a race, not retrying" >&2
+    exit 1
+  fi
   if ((i >= attempts)); then
     echo "could not publish ${tag} after ${attempts} attempts" >&2
     exit 1
   fi
-  echo "push refused (attempt ${i}); the other project probably published first, retrying"
+  echo "push refused (attempt ${i}): origin/${branch} moved, the other project published first; retrying"
   sleep $((i * delay))
 done

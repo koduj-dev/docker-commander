@@ -11,19 +11,21 @@ import (
 // fakeReprepro stands in for reprepro: it copies the .deb into pool/ and
 // regenerates dists/stable/Packages from the whole pool, like the real index.
 // When RACE_REMOTE is set it first publishes a competing package into that
-// remote — once — the way context-commander can between our fetch and push.
+// remote — once, or on every call with RACE_ALWAYS — the way context-commander
+// can between our fetch and push. Its scratch clones go under RACE_TMP.
 // FAIL_REPREPRO makes it fail. Every call is appended to CALL_LOG.
 const fakeReprepro = `#!/usr/bin/env bash
 set -euo pipefail
 echo "$5" >> "$CALL_LOG"
 [ -z "${FAIL_REPREPRO:-}" ] || { echo "reprepro: broken" >&2; exit 1; }
 regen() { mkdir -p dists/stable; ls pool > dists/stable/Packages; }
-if [ -n "${RACE_REMOTE:-}" ] && [ ! -e "$RACE_REMOTE.raced" ]; then
+if [ -n "${RACE_REMOTE:-}" ] && { [ -n "${RACE_ALWAYS:-}" ] || [ ! -e "$RACE_REMOTE.raced" ]; }; then
   touch "$RACE_REMOTE.raced"
-  other=$(mktemp -d)
+  other=$(mktemp -d -p "$RACE_TMP")
+  n=$(ls "$RACE_TMP" | wc -l)
   git clone -q "$RACE_REMOTE" "$other"
-  ( cd "$other" && mkdir -p pool && echo other > pool/ccd_1.0.deb && regen &&
-    git add -A && git -c user.name=o -c user.email=o@x commit -qm "ccd 1.0" && git push -q )
+  ( cd "$other" && mkdir -p pool && echo other > "pool/ccd_1.0.$n.deb" && regen &&
+    git add -A && git -c user.name=o -c user.email=o@x commit -qm "ccd 1.0.$n" && git push -q )
 fi
 mkdir -p pool
 cp "$5" pool/
@@ -61,10 +63,13 @@ func newAptEnv(t *testing.T) *aptEnv {
 	}
 	e.env = append(os.Environ(),
 		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"CALL_LOG="+e.calls, "APT_PUBLISH_DELAY=0",
+		"CALL_LOG="+e.calls, "APT_PUBLISH_DELAY=0", "RACE_TMP="+filepath.Join(dir, "race"),
 		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@x", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@x",
 		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
 
+	if err := os.Mkdir(filepath.Join(dir, "race"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	seed := filepath.Join(dir, "seed")
 	e.git(t, dir, "init", "-q", "--bare", "-b", "main", e.remote)
 	e.git(t, dir, "clone", "-q", e.remote, seed)
@@ -153,11 +158,11 @@ func TestAptPublishRetriesWhenTheOtherProjectPushedFirst(t *testing.T) {
 	if !strings.Contains(out, "push refused (attempt 1)") {
 		t.Fatalf("the race didn't refuse the first push, so the retry wasn't exercised:\n%s", out)
 	}
-	want := "ccd_1.0.deb\ndockercmd_1.7.4_amd64.deb\ndockercmd_1.7.5_amd64.deb"
+	want := "ccd_1.0.1.deb\ndockercmd_1.7.4_amd64.deb\ndockercmd_1.7.5_amd64.deb"
 	if got := e.remoteFile(t, "dists/stable/Packages"); got != want {
 		t.Errorf("index doesn't cover both projects:\n%s\nwant:\n%s", got, want)
 	}
-	if got := e.git(t, e.work, "--git-dir="+e.remote, "log", "--format=%s", "main"); got != "dockercmd 1.7.5\nccd 1.0\ndockercmd 1.7.4" {
+	if got := e.git(t, e.work, "--git-dir="+e.remote, "log", "--format=%s", "main"); got != "dockercmd 1.7.5\nccd 1.0.1\ndockercmd 1.7.4" {
 		t.Errorf("history (other project's commit must be kept, ours on top):\n%s", got)
 	}
 	if n := e.reprepros(t); n != 2 {
@@ -165,21 +170,39 @@ func TestAptPublishRetriesWhenTheOtherProjectPushedFirst(t *testing.T) {
 	}
 }
 
+// The other project keeps winning the race: give up after the attempt limit.
 func TestAptPublishGivesUp(t *testing.T) {
 	e := newAptEnv(t)
-	hook := filepath.Join(e.remote, "hooks", "pre-receive")
-	if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	out, err := e.publish(t, "APT_PUBLISH_ATTEMPTS=3")
+	out, err := e.publish(t, "RACE_REMOTE="+e.remote, "RACE_ALWAYS=1", "APT_PUBLISH_ATTEMPTS=3")
 	if err == nil {
-		t.Fatalf("publish succeeded against a remote that refuses every push:\n%s", out)
+		t.Fatalf("publish succeeded although every push lost the race:\n%s", out)
 	}
 	if !strings.Contains(out, "after 3 attempts") {
 		t.Errorf("output:\n%s", out)
 	}
 	if n := e.reprepros(t); n != 3 {
 		t.Errorf("reprepro ran %d times, want 3", n)
+	}
+}
+
+// A push refused while origin didn't move (no write access, a rejecting hook)
+// is not a race: fail at once with git's error instead of retrying and
+// blaming the other project.
+func TestAptPublishDoesNotRetryAPermanentRefusal(t *testing.T) {
+	e := newAptEnv(t)
+	hook := filepath.Join(e.remote, "hooks", "pre-receive")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\necho 'denied by hook' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err := e.publish(t)
+	if err == nil {
+		t.Fatalf("publish succeeded against a remote that refuses every push:\n%s", out)
+	}
+	if n := e.reprepros(t); n != 1 {
+		t.Errorf("reprepro ran %d times, want 1", n)
+	}
+	if strings.Contains(out, "push refused (attempt") || !strings.Contains(out, "not a race") || !strings.Contains(out, "denied by hook") {
+		t.Errorf("output:\n%s", out)
 	}
 }
 
