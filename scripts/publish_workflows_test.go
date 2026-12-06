@@ -155,8 +155,13 @@ func TestPublishWorkflowShape(t *testing.T) {
 	if strings.Contains(block(t, publishWF, "jobs", "homebrew"), "github.ref_name") {
 		t.Error("the homebrew job must publish the newest release, not a run's tag")
 	}
-	if !strings.Contains(runScript(t, block(t, publishWF, "jobs", "homebrew")), `VERSION="$(./scripts/newest-release.sh)"`) {
+	hb := runScript(t, block(t, publishWF, "jobs", "homebrew"))
+	if !strings.Contains(hb, `VERSION="$(./scripts/newest-release.sh)"`) {
 		t.Error("the homebrew job must publish the newest release")
+	}
+	// The formula template must come from the published version, not main.
+	if !strings.Contains(hb, `git show "${VERSION}:deploy/homebrew/dockercmd.rb.tmpl"`) || strings.Contains(hb, "deploy/homebrew/dockercmd.rb.tmpl >") {
+		t.Error("the homebrew job must render the template of the version it publishes")
 	}
 	if !strings.Contains(runScript(t, block(t, publishWF, "jobs", "apt")), `TAG="$(./scripts/newest-release.sh)"`) {
 		t.Error("an automatic APT run must publish the newest release")
@@ -180,9 +185,11 @@ case "$3" in
   inspect)
     ref=$6; tag=${ref##*:}
     [ "$4 $5" = "--format {{json .Manifest}}" ] || { echo "fake docker: format $4 $5" >&2; exit 1; }
+    [ -n "$FAKE_INSPECT_FAIL" ] && { echo "ERROR: unexpected status from HEAD request: 503 Service Unavailable" >&2; exit 1; }
     [ -f "$reg/$tag" ] || { echo "ERROR: $ref: not found" >&2; exit 1; }
     printf '{"mediaType":"application/vnd.oci.image.index.v1+json","digest":"%s"}\n' "$(cat "$reg/$tag")" ;;
   create)
+    [ -n "$FAKE_CREATE_FAIL" ] && { echo "ERROR: failed to push: 502 Bad Gateway" >&2; exit 1; }
     [ "$4" = "-t" ] || exit 1
     tag=${5##*:}; digest=${6##*@}
     grep -qx "$digest" "$reg"/* || { echo "fake docker: no source $6" >&2; exit 1; }
@@ -265,6 +272,65 @@ func TestImageTagsStepFailsWhenGHFails(t *testing.T) {
 	cmd.Env = scriptEnv(bin)
 	if out, err := cmd.CombinedOutput(); err == nil {
 		t.Fatalf("image-tags step succeeded although gh failed:\n%s", out)
+	}
+}
+
+func runImageTags(t *testing.T, env ...string) ([]byte, error) {
+	t.Helper()
+	step := runScript(t, block(t, publishWF, "jobs", "image-tags"))
+	bin := fakeGH(t, "v1.7.9\n", false)
+	fakeRegistry(t, bin, map[string]string{"1.7.9": "sha256:a179", "latest": "sha256:old", "1.7": "sha256:old"})
+	cmd := exec.Command("bash", "-c", step)
+	cmd.Dir = ".."
+	cmd.Env = append(scriptEnv(bin), env...)
+	return cmd.CombinedOutput()
+}
+
+// A failed retag must fail the job.
+func TestImageTagsStepFailsWhenARetagFails(t *testing.T) {
+	if out, err := runImageTags(t, "FAKE_CREATE_FAIL=1"); err == nil {
+		t.Fatalf("image-tags step succeeded although the retag failed:\n%s", out)
+	}
+}
+
+// Only "not found" means the image isn't there yet; a registry outage must fail
+// the job instead of passing with a warning and stale aliases.
+func TestImageTagsStepFailsOnRegistryErrors(t *testing.T) {
+	out, err := runImageTags(t, "FAKE_INSPECT_FAIL=1")
+	if err == nil {
+		t.Fatalf("image-tags step succeeded although the registry failed:\n%s", out)
+	}
+	if strings.Contains(string(out), "::warning::no image") {
+		t.Fatalf("a registry error was reported as a missing image:\n%s", out)
+	}
+}
+
+// GitHub marks every new release "Latest", a backport included, and the update
+// check reads /releases/latest. The step moves the badge to the newest release
+// and leaves it alone when it's already there.
+func TestLatestReleaseStep(t *testing.T) {
+	step := runScript(t, block(t, publishWF, "jobs", "latest-release"))
+	if !hasLine(block(t, publishWF, "jobs", "latest-release", "concurrency"), "group: latest-release") {
+		t.Error("latest-release must serialize")
+	}
+	for _, c := range []struct{ current, wantEdited string }{
+		{"v1.6.11", "v1.7.9"}, // a backport took the badge
+		{"v1.7.9", ""},        // already right: no edit
+	} {
+		bin := fakeGH(t, "v1.6.11\nv1.7.9\n", false)
+		if err := os.WriteFile(filepath.Join(bin, "latest"), []byte(c.current+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("bash", "-c", step)
+		cmd.Dir = ".."
+		cmd.Env = scriptEnv(bin)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("latest-release step (current %s): %v\n%s", c.current, err, out)
+		}
+		edited, _ := os.ReadFile(filepath.Join(bin, "edited"))
+		if strings.TrimSpace(string(edited)) != c.wantEdited {
+			t.Errorf("current %s: edited %q, want %q", c.current, edited, c.wantEdited)
+		}
 	}
 }
 

@@ -3,8 +3,7 @@ name: Publish
 # Brings the single-version channels up to the newest release: the signed APT
 # repository (koduj-dev/apt), the Homebrew formula (koduj-dev/homebrew-tap) and
 # the image tags `latest` and `X.Y` on ghcr.io. It runs after every Release run,
-# AND can be run from the Actions tab ("Run workflow") to retry a channel or to
-# put one specific tag into APT.
+# AND can be run from the Actions tab ("Run workflow") to retry a channel.
 #
 # Why here and not in release.yml:
 #   - workflow_run always runs THIS file from the default branch. A backport
@@ -30,7 +29,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "APT only: release tag to (re)publish (default: the newest vX.Y.Z release)"
+        description: "APT only: release tag to re-publish (default: the newest vX.Y.Z release; reprepro won't replace a newer version with an older one)"
         required: false
 
 jobs:
@@ -122,6 +121,8 @@ jobs:
       TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # the tag fetch below is a public read
 
       - name: Bump the Homebrew tap formula
         if: ${{ env.TAP_TOKEN != '' }}
@@ -195,10 +196,19 @@ jobs:
           # single-source imagetools create is a carbon copy: same digest, so
           # the signature and attestations made for it still apply.
           retag() {
-            local alias=$1 version=$2 want have
-            if ! want="$(digest "${img}:${version#v}")"; then
-              echo "::warning::no image ${img}:${version#v} (yet); ${alias} left as it is"
-              return 0
+            local alias=$1 version=$2 want have err
+            err="$(mktemp)"
+            if ! want="$(digest "${img}:${version#v}" 2> "$err")"; then
+              cat "$err" >&2
+              # Only a missing image is expected (its build failed, or it is
+              # still being pushed and its own Publish run comes later). Any
+              # other error (registry down, auth, rate limit) must fail the job
+              # rather than leave the aliases stale behind a warning.
+              if grep -qi 'not found' "$err"; then
+                echo "::warning::no image ${img}:${version#v} (yet); ${alias} left as it is"
+                return 0
+              fi
+              return 1
             fi
             have="$(digest "${img}:${alias}" 2>/dev/null || true)"
             if [ "$have" = "$want" ]; then
@@ -212,3 +222,32 @@ jobs:
             retag "$line" "$version"
           done <<< "$lines"
           retag latest "$newest"
+
+  latest-release:
+    runs-on: ubuntu-latest
+    # GitHub marks a newly created release "Latest" by default, a backport
+    # included. The in-app update check and self-update read /releases/latest,
+    # so a 1.7.4 install would be told it is up to date with 1.6.7 out. Point
+    # the badge back at the newest release (#396).
+    concurrency:
+      group: latest-release
+      cancel-in-progress: false
+    permissions:
+      contents: write # mark a release as Latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Mark the newest release as Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          newest="$(./scripts/newest-release.sh)"
+          current="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)"
+          if [ "$current" = "$newest" ]; then
+            echo "Latest is already ${newest}"
+            exit 0
+          fi
+          gh release edit "$newest" -R "$GITHUB_REPOSITORY" --latest
+          echo "Latest: ${current} -> ${newest}"

@@ -120,15 +120,15 @@ All notable changes to Docker Commander are documented here. The format follows
   deploys, builds and scans failed with *Host key verification failed*, because
   the `docker` CLI checked only `~/.ssh/known_hosts`. They now verify against
   the trusted key, like the rest of the app (#397).
-- **A backport release no longer replaces the newest version in APT, Homebrew
-  and the image's `latest` tag.** The APT publish used whatever release was
-  marked latest instead of the tag that triggered it, the Homebrew formula was
-  rewritten for every tag, and `latest` on ghcr.io moved to any stable tag, so
-  tagging a patch for an older line would have downgraded installs. All three,
-  and the `X.Y` image tags, now follow the newest `vX.Y.Z`, even when releases
-  land close together. They are published by a new **Publish** workflow that
-  runs after every release; a manual run can still put a specific tag into
-  APT (#396).
+- **A backport release no longer replaces the newest version in APT, Homebrew,
+  the image's `latest` tag or GitHub's "Latest" release.** The APT publish used
+  whatever release was marked latest instead of the tag that triggered it, the
+  Homebrew formula was rewritten for every tag, `latest` on ghcr.io moved to any
+  stable tag, and GitHub marked every new release "Latest", which the update
+  check reads, so tagging a patch for an older line would have downgraded
+  installs or hidden the newer version. All of them, and the `X.Y` image tags,
+  now follow the newest `vX.Y.Z`, even when releases land close together. A new
+  **Publish** workflow does this after every release (#396).
 
 ## [1.7.4] — 2026-11-16
 

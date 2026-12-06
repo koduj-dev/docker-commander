@@ -25,6 +25,11 @@ echo "$@" >> '` + filepath.Join(bin, "gh.args") + `'
 case "$*" in
   "release list -R koduj-dev/docker-commander --exclude-drafts --limit 200 --json tagName -q .[].tagName")
     cat '` + rel + `' ;;
+  "release view -R koduj-dev/docker-commander --json tagName -q .tagName")
+    cat '` + filepath.Join(bin, "latest") + `' ;;
+  "release edit "*" -R koduj-dev/docker-commander --latest")
+    set -- $*; printf '%s\n' "$3" > '` + filepath.Join(bin, "latest") + `'
+    echo "$3" >> '` + filepath.Join(bin, "edited") + `' ;;
   "release list "*)
     # Unfiltered: JSON, which matches no tag pattern.
     sed 's/.*/{"tagName":"&"}/' '` + rel + `' | paste -sd, | sed 's/^/[/;s/$/]/' ;;
