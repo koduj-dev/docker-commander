@@ -107,12 +107,21 @@ same rules apply when adding a TCP host:
   (both or neither) as a matching PEM pair;
 - a `unix://` socket takes no TLS settings.
 
-The audit log records the old and new address (any stored user and password left
-out), which TLS fields changed (never their values) and whether a quarantine
+The audit log records the old and new address (shown as in the host list, see
+below), which TLS fields changed (never their values) and whether a quarantine
 was lifted (`host.connection`).
 
 Each conversion is written to the log (`hosts: host N (…) was a local host…`),
-with any user and password in the old address left out, as in the host list.
+with the old address shown as in the host list.
+
+**How an address is shown.** An address stored by an older version may carry a
+user and password, or a token in its query or fragment. Wherever Docker
+Commander shows a TCP host's address — the host list in the API and the MCP
+`list_hosts` tool, the startup log and the audit log — it leaves the user and
+password out and replaces everything from the first `?` or `#` with `?…`, so
+`tcp://user:pass@host:2376?token=abc` is shown as `tcp://host:2376?…`. An
+address with an `@` that can't be placed is shown as `<redacted>`. An SSH
+host's address is shown as is (its user is the login name).
 A converted host is no longer the shared local host, so users whose role is
 limited to certain hosts need it added to their role to keep seeing it.
 

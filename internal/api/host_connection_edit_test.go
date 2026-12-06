@@ -317,6 +317,19 @@ func TestUpdateHost_AuditRedactsStoredCredentials(t *testing.T) {
 	if detail == "" || strings.Contains(detail, "hunter2") || strings.Contains(detail, "deploy:") {
 		t.Fatalf("SECURITY: audit detail = %q; want it without the stored credentials", detail)
 	}
+
+	// A token in an old address's query or fragment doesn't reach it either.
+	id, err = st.CreateHost(ctx, &store.Host{Name: "old-query", Kind: "tcp", Address: "tcp://10.0.0.9:2375?token=tok123#tok456"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := patchHost(t, srv, id, admin, "admin", `{"address":"tcp://10.0.0.9:2375"}`); rec.Code != http.StatusOK {
+		t.Fatalf("address edit → %d (%s)", rec.Code, rec.Body.String())
+	}
+	detail = lastAuditDetail(t, st, "host.connection")
+	if !strings.Contains(detail, "address tcp://10.0.0.9:2375?… -> tcp://10.0.0.9:2375") || strings.Contains(detail, "tok123") || strings.Contains(detail, "tok456") {
+		t.Fatalf("SECURITY: audit detail = %q; want the old query left out with a marker", detail)
+	}
 }
 
 // Creating a tcp host follows the same rules as editing one.

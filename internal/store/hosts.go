@@ -307,11 +307,14 @@ func ValidateTLSSettings(addr, ca, cert, key string) error {
 	return nil
 }
 
-// RedactAddress drops any user/password from an address before it is shown or
-// logged. Addresses are validated without them now, but an older row may hold
-// one. It doesn't rely on URL parsing, which fails on exactly the odd strings
-// an old row may hold: whatever precedes the last '@' of the authority goes,
-// and an address with an '@' it can't place is not shown at all.
+// RedactAddress drops any user/password, query and fragment from an address
+// before it is shown or logged. Addresses are validated without them now, but
+// an older row may hold one, and a query may carry a token
+// ("tcp://h:2376?token=…"). It doesn't rely on URL parsing, which fails on
+// exactly the odd strings an old row may hold: whatever precedes the last '@'
+// of the authority goes, an address with an '@' it can't place is not shown at
+// all, and everything from the first '?' or '#' is replaced by the marker
+// "?…", so the reader can tell something was left out.
 func RedactAddress(addr string) string {
 	prefix, rest := "", addr
 	if i := strings.Index(addr, "://"); i >= 0 {
@@ -326,6 +329,9 @@ func RedactAddress(addr string) string {
 	}
 	if strings.Contains(tail, "@") {
 		return "<redacted>"
+	}
+	if j := strings.IndexAny(tail, "?#"); j >= 0 {
+		tail = tail[:j] + "?…"
 	}
 	return prefix + auth + tail
 }

@@ -437,6 +437,12 @@ func TestRedactAddress(t *testing.T) {
 		"tcp://10.0.0.5:2376":           "tcp://10.0.0.5:2376",
 		"unix:///run/docker.sock":       "unix:///run/docker.sock",
 		"tcp://a@b:pa@ss@h:1":           "tcp://h:1",
+		"tcp://h:2376?token=s3cret":     "tcp://h:2376?…",
+		"tcp://h:2376/base#s3cret":      "tcp://h:2376/base?…",
+		"tcp://u:p@h:2376?token=s3cret": "tcp://h:2376?…",
+		"tcp://h:2376?":                 "tcp://h:2376?…",
+		"h:2376#frag":                   "h:2376?…",
+		"tcp://u:p?x@h:1":               "<redacted>",
 	} {
 		if got := RedactAddress(in); got != want {
 			t.Errorf("RedactAddress(%q) = %q, want %q", in, got, want)
@@ -451,7 +457,7 @@ func TestMigrateStrayLocalHosts_LogRedactsCredentials(t *testing.T) {
 		if err := s.EnsureLocalHost(ctx); err != nil {
 			t.Fatal(err)
 		}
-		for i, addr := range []string{"tcp://deploy:hunter2@10.0.0.5:2375", "ssh://deploy:hunter2@10.0.0.6"} {
+		for i, addr := range []string{"tcp://deploy:hunter2@10.0.0.5:2375", "ssh://deploy:hunter2@10.0.0.6", "tcp://10.0.0.7:2375?token=hunter2", "TCP://10.0.0.8:2375#hunter2"} {
 			if _, err := s.db.ExecContext(ctx, `INSERT INTO hosts (name, kind, address, created_at) VALUES (?, 'local', ?, '2026-01-01T00:00:00Z')`, fmt.Sprintf("legacy-%d", i), addr); err != nil {
 				t.Fatal(err)
 			}
@@ -460,7 +466,7 @@ func TestMigrateStrayLocalHosts_LogRedactsCredentials(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(msgs) < 2 {
+		if len(msgs) < 4 {
 			t.Fatalf("envTLS=%v: want a line per converted host, got %q", envTLS, msgs)
 		}
 		for _, m := range msgs {

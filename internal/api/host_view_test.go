@@ -45,6 +45,11 @@ func TestHostView_RedactsLegacyCredentials(t *testing.T) {
 	if row["address"] != "tcp://10.0.0.5:2375" {
 		t.Errorf("SECURITY: tcp address shown as %v", row["address"])
 	}
+	// A query or fragment may carry a token: left out, with a marker.
+	row = hostView(store.Host{Kind: "tcp", Address: "tcp://10.0.0.5:2375/base?token=tok123#tok456"}, monitor.HostHealth{}, false)
+	if row["address"] != "tcp://10.0.0.5:2375/base?…" {
+		t.Errorf("SECURITY: tcp address with a query shown as %v", row["address"])
+	}
 	row = hostView(store.Host{Kind: "ssh", Address: "deploy@box.lan"}, monitor.HostHealth{}, false)
 	if row["address"] != "deploy@box.lan" {
 		t.Errorf("ssh address shown as %v, want the login kept", row["address"])

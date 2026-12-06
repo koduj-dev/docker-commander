@@ -41,8 +41,9 @@ All notable changes to Docker Commander are documented here. The format follows
   no user, password, query or fragment, so `http(s)://` addresses and `tcp://`
   without a port, which were accepted before, are refused; certificates must
   parse, a client certificate needs its key, and a unix socket takes no TLS.
-  The host list and the logs no longer show a user and password stored in an
-  older host address.
+  The host list (API and MCP), the logs and the audit log no longer show a
+  user and password, query or fragment stored in an older host address (a
+  query or fragment is shown as `?…`).
   Maintenance windows that cover the local host are listed in the log for
   review, and an address stored on the local host itself is reported by the
   diagnostics. Disabling or deleting the local host, which every user shares,
