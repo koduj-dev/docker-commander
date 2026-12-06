@@ -36,19 +36,45 @@ All notable changes to Docker Commander are documented here. The format follows
   there too (GHSA-vxg7-3xw7-pw53).
 - **Browsing a volume never creates it.** The file browser refuses a volume that
   doesn't exist (GHSA-7jmp-rrpg-9372).
+- **Host scope of combined roles.** A user holding a writable role on some hosts
+  and a read-only role on others could change things on the read-only hosts too.
+  Writes now need a writable grant on the host they target, and a role's
+  sections and hosts are saved together. The project, alert and audit lists and
+  container metrics history follow their own section's host scope,
+  and records that apply to every host (alert rules, log parsing rules, project
+  templates, service blocks, compose fragments, registries, adding a host) need
+  write on every host (GHSA-q958-wv77-w8v9, GHSA-8p2j-cx9q-w3xj).
+
+### Changed
+
+- Routine Go, npm and GitHub Actions dependency updates, among them the Docker
+  client (moby API 1.57), the MCP Go SDK 1.9 and SQLite 1.64. The Topology
+  graph moves to React Flow 13; it keeps its dark theme and the same fit
+  padding. The test-only `ws` package goes to 8.23.1 (GHSA-37g9-w4hg-h9qr, a
+  dev dependency, not in the shipped binary).
 
 ### Fixed
 
 - **A restored seed volume keeps its driver and labels.** When a failed deploy
   had removed a seeded volume, the restore recreated it as a plain local volume:
   an NFS or other driver volume came back on local disk, without its labels.
-
 - **APT publish no longer fails when context-commander releases at the same
   time.** Both projects publish into the shared `koduj-dev/apt` repository. When
   the other one pushed first, our push was refused and the new `.deb` packages
   were missing from APT until someone re-ran the job. The publish now rebuilds
   the archive on top of the other project's commit and retries, so both
   packages end up in one signed index (#374).
+- **Deploys to an SSH host use the host key trusted in Docker Commander.** A
+  host trusted with **Trust this host** worked for the dashboard, but project
+  deploys, builds and scans failed with *Host key verification failed*, because
+  the `docker` CLI checked only `~/.ssh/known_hosts`. They now verify against
+  the trusted key, like the rest of the app (#397).
+- **A backport release no longer replaces the newest version in APT and
+  Homebrew.** The APT publish used whatever release was marked latest instead of
+  the tag that triggered it, and the Homebrew formula was rewritten for every
+  tag, so tagging a patch for an older line would have downgraded `brew`
+  installs. Both now publish only the newest `vX.Y.Z`; a manual APT run for a
+  specific tag still goes ahead (#396).
 
 ## [1.7.4] — 2026-11-16
 

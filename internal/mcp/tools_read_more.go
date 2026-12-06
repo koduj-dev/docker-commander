@@ -257,7 +257,7 @@ func (h *handler) recentAudit(ctx context.Context, req *mcpsdk.CallToolRequest, 
 	}
 	// Scoped to the hosts this principal may see, like the REST log. This tool
 	// used to return every host's entries to any holder of "audit".
-	ids, all := h.scopedHostIDs(ctx, p)
+	ids, all := h.scopedHostIDs(ctx, p, "audit", false)
 	entries, err := h.deps.Store.RecentAudit(ctx, limit, 0, ids, all)
 	if err != nil {
 		return nil, recentAuditOut{}, err

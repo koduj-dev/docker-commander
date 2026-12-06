@@ -136,9 +136,11 @@ func TestPentestSaveAsTemplate_OutOfScopeProjectIsRefused(t *testing.T) {
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 
-	// 404 like a missing id, so the id space doesn't map what runs elsewhere.
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("SECURITY: save-as-template from an out-of-scope project → %d, want 404\nbody: %s",
+	// Templates apply to every host, so a host-scoped writer is refused up front
+	// (403); the record check behind it answers 404 like a missing id. Either
+	// way nothing may be copied.
+	if rec.Code != http.StatusForbidden && rec.Code != http.StatusNotFound {
+		t.Fatalf("SECURITY: save-as-template from an out-of-scope project → %d, want 403 or 404\nbody: %s",
 			rec.Code, strings.TrimSpace(rec.Body.String()))
 	}
 	tpls, err := srv.store.ListProjectTemplates(t.Context())
@@ -155,6 +157,7 @@ func TestPentestSaveAsTemplate_OutOfScopeProjectIsRefused(t *testing.T) {
 func TestSaveAsTemplate_InScopeProjectStillWorks(t *testing.T) {
 	srv, _, authenticate := recordRouteFixture(t)
 	srv.cfg.DataDir = t.TempDir()
+	widenFixtureRole(t, srv) // templates need write on every host
 	id, err := srv.store.CreateProject(t.Context(), &store.Project{Name: "staging-api", Slug: "staging-api", HostID: 7})
 	if err != nil {
 		t.Fatal(err)
@@ -198,11 +201,37 @@ func TestCheckAccess_UnnamedHostNeedsAnUnscopedGrant(t *testing.T) {
 	}
 }
 
-// PENTEST (GHSA-9cp3-6qrv-wpvq): host creation is authorized against host 0, so
-// any Hosts writer — even one scoped to a single host — reaches it. Adding a
-// local row would redirect host 0, which is in everyone's scope.
+// PENTEST (GHSA-9cp3-6qrv-wpvq): adding a local row would redirect host 0,
+// which is in everyone's scope. A host-scoped Hosts writer is refused up front
+// (adding a host needs write on every host); a writer who holds every host,
+// short of admin, must still get no local row.
 func TestPentestCreateHost_LocalKindRefusedForScopedWriter(t *testing.T) {
 	srv, _, authenticate := recordRouteFixture(t) // Hosts write on host 7 only
+	createHosts(t, srv, authenticate, http.StatusForbidden)
+	widenFixtureRole(t, srv)
+	createHosts(t, srv, authenticate, http.StatusBadRequest)
+}
+
+// widenFixtureRole lifts recordRouteFixture's role from host 7 to every host.
+func widenFixtureRole(t *testing.T, srv *Server) {
+	t.Helper()
+	roles, err := srv.store.ListRoles(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range roles {
+		if r.Name == "Scoped" {
+			if err := srv.store.UpdateRole(t.Context(), r.ID, r.Name, r.Description, r.Sections, nil); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+	}
+	t.Fatal("fixture role not found")
+}
+
+func createHosts(t *testing.T, srv *Server, authenticate func(*http.Request), want int) {
+	t.Helper()
 	for _, kind := range []string{"local", ""} {
 		body := `{"name":"aaa","kind":"` + kind + `","address":"tcp://10.255.255.9:2375"}`
 		req := httptest.NewRequest("POST", "/api/hosts", strings.NewReader(body))
@@ -210,8 +239,8 @@ func TestPentestCreateHost_LocalKindRefusedForScopedWriter(t *testing.T) {
 		authenticate(req)
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
-		if rec.Code != http.StatusBadRequest {
-			t.Errorf("SECURITY: creating a host of kind %q → %d, want 400 (%s)", kind, rec.Code, strings.TrimSpace(rec.Body.String()))
+		if rec.Code != want {
+			t.Errorf("SECURITY: creating a host of kind %q → %d, want %d (%s)", kind, rec.Code, want, strings.TrimSpace(rec.Body.String()))
 		}
 	}
 	hosts, _ := srv.store.ListHosts(t.Context())

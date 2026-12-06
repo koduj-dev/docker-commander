@@ -148,7 +148,8 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 	names := s.hostNames(r.Context())
 	// A project names its target host, so listing one on an out-of-scope host
 	// would disclose that host's workloads to someone who can't deploy there.
-	visible := s.visibleHosts(r)
+	// Scoped by the "projects" grant, not reach in other sections.
+	visible := s.sectionVisibleHosts(r, "projects")
 	out := make([]projectJSON, 0, len(projects))
 	for _, p := range projects {
 		if !visible(p.HostID) {
