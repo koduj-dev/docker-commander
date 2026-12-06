@@ -564,13 +564,30 @@ func instanceWideWrite(r *http.Request) bool {
 	case "parse-rules", "service-blocks", "compose-fragments", "alert-rules":
 		return true
 	case "project-templates":
-		return rest != "preview"
+		// Exempt only the exact non-mutating shape: POST /project-templates/preview.
+		return !(r.Method == http.MethodPost && rest == "preview")
 	case "registries":
-		return !strings.HasSuffix(rest, "/test")
+		// Exempt only POST /registries/{numeric id}/test (a login attempt). Matching
+		// method and exact shape keeps a future string-id route from slipping in.
+		return !(r.Method == http.MethodPost && isNumericTestPath(rest))
 	case "hosts":
 		return rest == ""
 	}
 	return false
+}
+
+// isNumericTestPath reports whether rest is exactly "<digits>/test".
+func isNumericTestPath(rest string) bool {
+	id, ok := strings.CutSuffix(rest, "/test")
+	if !ok || id == "" {
+		return false
+	}
+	for _, c := range id {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // callerMaySeeSectionHost reports whether the caller may read section on hostID.
