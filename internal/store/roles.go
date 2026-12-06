@@ -459,7 +459,8 @@ func (s *Store) DeleteRole(ctx context.Context, id int64) error {
 	// One transaction. Separate deletes could stop half way — the role still
 	// listed but holding no users, or worse, its host scope gone while its
 	// sections stay, which reads as "every host". role_sections goes too: it
-	// used to be left behind, and a later role reusing the id inherited it.
+	// used to be left behind as garbage (role ids are AUTOINCREMENT and never
+	// reused, so no later role picked it up).
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

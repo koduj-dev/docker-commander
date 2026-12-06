@@ -17,8 +17,12 @@ import (
 	"github.com/koduj-dev/docker-commander/internal/store"
 )
 
-// connEditFixture is a server over a file-backed store holding one tcp host,
-// quarantined the way the startup migration does it, plus an admin.
+const migratedAddr = "tcp://10.255.255.5:2376"
+
+// connEditFixture is a server over a file-backed store holding one host in
+// exactly the shape the startup migration leaves a no-TLS conversion: kind
+// tcp, a dialable tcp:// address, NO TLS settings of its own, disabled and
+// quarantined with the no-tls code. Plus an admin.
 func connEditFixture(t *testing.T) (srv *Server, st *store.Store, hostID, admin int64) {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "dc.db")
@@ -30,11 +34,11 @@ func connEditFixture(t *testing.T) (srv *Server, st *store.Store, hostID, admin 
 	ctx := context.Background()
 	srv = &Server{cfg: config.Config{}, store: st, docker: docker.NewManager(st)}
 	t.Cleanup(srv.docker.Close)
-	hostID, err = st.CreateHost(ctx, &store.Host{Name: "tls", Kind: "tcp", Address: "tcp://10.255.255.5:2376", TLSCA: "OLDCA"})
+	hostID, err = st.CreateHost(ctx, &store.Host{Name: "tls", Kind: "tcp", Address: migratedAddr, Disabled: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	setHostQuarantine(t, dbPath, hostID, "needs its certificates")
+	setHostQuarantine(t, dbPath, hostID, "needs its certificates", store.QuarantineNoTLS)
 	admin, err = st.CreateUser(ctx, &store.User{Username: "root", Role: "admin"})
 	if err != nil {
 		t.Fatal(err)
@@ -42,16 +46,16 @@ func connEditFixture(t *testing.T) (srv *Server, st *store.Store, hostID, admin 
 	return srv, st, hostID, admin
 }
 
-// setHostQuarantine writes hosts.quarantine directly, as
-// store.MigrateStrayLocalHosts does at startup (nothing else sets it).
-func setHostQuarantine(t *testing.T, dbPath string, id int64, reason string) {
+// setHostQuarantine writes the quarantine columns directly, as
+// store.MigrateStrayLocalHosts does at startup (nothing else sets them).
+func setHostQuarantine(t *testing.T, dbPath string, id int64, reason, code string) {
 	t.Helper()
 	db, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.ExecContext(context.Background(), `UPDATE hosts SET quarantine = ? WHERE id = ?`, reason, id); err != nil {
+	if _, err := db.ExecContext(context.Background(), `UPDATE hosts SET quarantine = ?, quarantine_code = ? WHERE id = ?`, reason, code, id); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -67,9 +71,24 @@ func patchHost(t *testing.T, srv *Server, hostID, uid int64, role, body string) 
 	return rec
 }
 
-// A quarantined host (a converted local row that lost its TLS settings) is
-// fixed by editing its connection settings in place — projects keep pointing at
-// its id. Enabling it, or editing its alert email, must not lift the quarantine.
+func lastAuditDetail(t *testing.T, st *store.Store, action string) string {
+	t.Helper()
+	entries, err := st.RecentAudit(context.Background(), 20, 0, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Action == action {
+			return e.Detail
+		}
+	}
+	return ""
+}
+
+// A host quarantined because its TLS came from the environment is fixed by
+// giving it TLS of its own, in place — projects keep pointing at its id.
+// Enabling it, editing its alert email, re-saving its address or clearing its
+// CA would leave it dialling plain HTTP, so none of them lift the quarantine.
 func TestUpdateHost_ConnectionEditLiftsQuarantine(t *testing.T) {
 	srv, st, id, admin := connEditFixture(t)
 	ctx := context.Background()
@@ -82,68 +101,71 @@ func TestUpdateHost_ConnectionEditLiftsQuarantine(t *testing.T) {
 		return h
 	}
 
-	for _, body := range []string{`{"disabled":false}`, `{"alertEmail":"ops@example.test"}`} {
+	for _, body := range []string{
+		`{"disabled":false}`,
+		`{"alertEmail":"ops@example.test"}`,
+		`{"address":"` + migratedAddr + `"}`,
+		`{"tlsCa":""}`,
+	} {
 		if rec := patchHost(t, srv, id, admin, "admin", body); rec.Code != http.StatusOK {
 			t.Fatalf("PATCH %s → %d (%s)", body, rec.Code, rec.Body.String())
 		}
 		if host().Quarantine == "" {
-			t.Fatalf("SECURITY: PATCH %s lifted the quarantine without new connection settings", body)
+			t.Fatalf("SECURITY: PATCH %s lifted a no-TLS quarantine while the host still dials plain HTTP", body)
 		}
 	}
+	// A key alone is refused (no certificate to go with it), nothing written.
+	if rec := patchHost(t, srv, id, admin, "admin", `{"tlsKey":"K"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("a key without a certificate → %d, want 400", rec.Code)
+	}
+	if h := host(); h.TLSKey != "" || h.Quarantine == "" {
+		t.Fatalf("SECURITY: a refused key-only edit wrote something: %+v", h)
+	}
 
-	// The admin adds the certificates: the quarantine is lifted, the address
-	// kept, and the audit entry says what changed without the values.
+	// The admin adds real TLS: lifted, address kept, and the audit entry says
+	// what changed without the values.
 	if rec := patchHost(t, srv, id, admin, "admin", `{"tlsCa":"CA","tlsCert":"CERT","tlsKey":"SECRETKEY"}`); rec.Code != http.StatusOK {
 		t.Fatalf("TLS edit → %d (%s)", rec.Code, rec.Body.String())
 	}
 	h := host()
-	if h.Quarantine != "" || h.TLSCA != "CA" || h.TLSCert != "CERT" || h.TLSKey != "SECRETKEY" || h.Address != "tcp://10.255.255.5:2376" {
+	if h.Quarantine != "" || h.TLSCA != "CA" || h.TLSCert != "CERT" || h.TLSKey != "SECRETKEY" || h.Address != migratedAddr {
 		t.Fatalf("TLS edit not applied (address kept, quarantine lifted): %+v", h)
 	}
-	entries, err := st.RecentAudit(ctx, 10, 0, nil, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var detail string
-	for _, e := range entries {
-		if e.Action == "host.connection" {
-			detail = e.Detail
-			break
-		}
-	}
-	for _, want := range []string{"address tcp://10.255.255.5:2376 -> tcp://10.255.255.5:2376", "TLS changed: ca, cert, key", "quarantine lifted"} {
+	detail := lastAuditDetail(t, st, "host.connection")
+	for _, want := range []string{"address " + migratedAddr + " -> " + migratedAddr, "TLS changed: ca, cert, key", "quarantine lifted"} {
 		if !strings.Contains(detail, want) {
 			t.Errorf("audit detail %q lacks %q", detail, want)
 		}
 	}
-	for _, secret := range []string{"SECRETKEY", "CERT", "OLDCA"} {
+	for _, secret := range []string{"SECRETKEY", "CERT"} {
 		if strings.Contains(detail, secret) {
 			t.Errorf("SECURITY: audit detail carries a TLS value (%q): %q", secret, detail)
 		}
 	}
-
-	// Editing only the address: applied, TLS kept.
-	if rec := patchHost(t, srv, id, admin, "admin", `{"address":"unix:///run/docker.sock"}`); rec.Code != http.StatusOK {
-		t.Fatalf("address edit → %d (%s)", rec.Code, rec.Body.String())
-	}
-	if h := host(); h.Address != "unix:///run/docker.sock" || h.TLSCA != "CA" {
-		t.Fatalf("address edit not applied: %+v", h)
-	}
 }
 
-// A connection edit's new address must be dialable: unix:///path or
-// tcp://host:port. ssh:// on a tcp host, an empty address and junk are refused
-// and nothing is written.
-func TestUpdateHost_ConnectionEditRefusesUndialableAddress(t *testing.T) {
+// A connection edit's new address must be unix:///path or tcp://host:port with
+// no credentials, query or fragment; a certificate needs its key. Refused edits
+// write nothing.
+func TestUpdateHost_ConnectionEditRefusesInvalidSettings(t *testing.T) {
 	srv, st, id, admin := connEditFixture(t)
-	for _, addr := range []string{"ssh://admin@10.0.0.6", "", "10.0.0.6:2375", "tcp://10.0.0.6", "unix://docker.sock"} {
-		body := `{"address":"` + addr + `","tlsCa":"NEW"}`
+	for _, body := range []string{
+		`{"address":"ssh://admin@10.0.0.6","tlsCa":"NEW"}`,
+		`{"address":"","tlsCa":"NEW"}`,
+		`{"address":"10.0.0.6:2375"}`,
+		`{"address":"tcp://10.0.0.6"}`,
+		`{"address":"unix://docker.sock"}`,
+		`{"address":"tcp://user:pass@10.0.0.6:2375"}`,
+		`{"address":"tcp://10.0.0.6:2375?tls=1"}`,
+		`{"address":"tcp://10.0.0.6:2375#x"}`,
+		`{"tlsCert":"CERT"}`,
+	} {
 		if rec := patchHost(t, srv, id, admin, "admin", body); rec.Code != http.StatusBadRequest {
-			t.Errorf("address %q → %d, want 400", addr, rec.Code)
+			t.Errorf("%s → %d, want 400", body, rec.Code)
 		}
 	}
 	h, _ := st.HostByID(context.Background(), id)
-	if h.Address != "tcp://10.255.255.5:2376" || h.TLSCA != "OLDCA" || h.Quarantine == "" {
+	if h.Address != migratedAddr || h.TLSCA != "" || h.TLSCert != "" || h.Quarantine == "" {
 		t.Fatalf("SECURITY: a refused edit changed the host: %+v", h)
 	}
 }
@@ -169,7 +191,7 @@ func TestPentestUpdateHost_ConnectionEditIsAdminOnly(t *testing.T) {
 	}
 	for _, body := range []string{
 		`{"address":"tcp://10.66.66.66:2375"}`,
-		`{"tlsCa":"","tlsCert":"","tlsKey":""}`,
+		`{"tlsCa":"CA","tlsCert":"CERT","tlsKey":"KEY"}`,
 		`{"address":"tcp://10.66.66.66:2375","alertEmail":"x@example.test"}`,
 	} {
 		if rec := patchHost(t, srv, id, uid, "user", body); rec.Code != http.StatusForbidden {
@@ -177,7 +199,7 @@ func TestPentestUpdateHost_ConnectionEditIsAdminOnly(t *testing.T) {
 		}
 	}
 	h, _ := st.HostByID(ctx, id)
-	if h.Address != "tcp://10.255.255.5:2376" || h.TLSCA != "OLDCA" || h.AlertEmail != "" || h.Quarantine == "" {
+	if h.Address != migratedAddr || h.TLSCA != "" || h.AlertEmail != "" || h.Quarantine == "" {
 		t.Fatalf("SECURITY: a refused edit wrote something: %+v", h)
 	}
 	// The same writer may still change what Hosts write covers.
@@ -200,5 +222,77 @@ func TestUpdateHost_ConnectionEditRefusesSSH(t *testing.T) {
 	}
 	if h, _ := st.HostByID(ctx, id); h.Address != "deploy@box.lan" {
 		t.Errorf("SECURITY: an ssh host was repointed under its pinned key: %q", h.Address)
+	}
+}
+
+// A connection edit drops the cached client: the next operation must dial the
+// new address, not keep using the old one.
+func TestUpdateHost_ConnectionEditRebuildsTheClient(t *testing.T) {
+	srv, st, _, admin := connEditFixture(t)
+	ctx := context.Background()
+	id, err := st.CreateHost(ctx, &store.Host{Name: "plain", Kind: "tcp", Address: "tcp://10.255.255.7:2375"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := srv.docker.Client(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := patchHost(t, srv, id, admin, "admin", `{"address":"tcp://10.255.255.8:2375"}`); rec.Code != http.StatusOK {
+		t.Fatalf("address edit → %d (%s)", rec.Code, rec.Body.String())
+	}
+	after, err := srv.docker.Client(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after == before || !strings.Contains(after.DaemonHost(), "10.255.255.8") {
+		t.Fatalf("SECURITY: after repointing, the cached client still dials %s", after.DaemonHost())
+	}
+}
+
+// An address an older version stored with credentials never reaches the
+// audit log.
+func TestUpdateHost_AuditRedactsStoredCredentials(t *testing.T) {
+	srv, st, _, admin := connEditFixture(t)
+	ctx := context.Background()
+	id, err := st.CreateHost(ctx, &store.Host{Name: "old", Kind: "tcp", Address: "tcp://deploy:hunter2@10.0.0.9:2375"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := patchHost(t, srv, id, admin, "admin", `{"address":"tcp://10.0.0.9:2375"}`); rec.Code != http.StatusOK {
+		t.Fatalf("address edit → %d (%s)", rec.Code, rec.Body.String())
+	}
+	detail := lastAuditDetail(t, st, "host.connection")
+	if detail == "" || strings.Contains(detail, "hunter2") || strings.Contains(detail, "deploy:") {
+		t.Fatalf("SECURITY: audit detail = %q; want it without the stored credentials", detail)
+	}
+}
+
+// Creating a tcp host follows the same rules as editing one.
+func TestCreateHost_ValidatesTCPConnection(t *testing.T) {
+	srv, st, _, admin := connEditFixture(t)
+	create := func(body string) int {
+		req := httptest.NewRequest("POST", "/api/hosts", strings.NewReader(body)).WithContext(ctxAs(admin, "admin"))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.handleCreateHost(rec, req)
+		return rec.Code
+	}
+	for _, addr := range []string{"tcp://user:pass@10.0.0.9:2375", "tcp://10.0.0.9:2375?x", "tcp://10.0.0.9:2375#f", "10.0.0.9:2375", ""} {
+		if code := create(`{"name":"bad","kind":"tcp","address":"` + addr + `"}`); code != http.StatusBadRequest {
+			t.Errorf("creating a tcp host at %q → %d, want 400", addr, code)
+		}
+	}
+	if code := create(`{"name":"bad","kind":"tcp","address":"tcp://10.0.0.9:2376","tlsCert":"CERT"}`); code != http.StatusBadRequest {
+		t.Errorf("a certificate without its key → %d, want 400", code)
+	}
+	hosts, _ := st.ListHosts(context.Background())
+	for _, h := range hosts {
+		if h.Name == "bad" {
+			t.Fatalf("a refused create left a row: %+v", h)
+		}
+	}
+	if code := create(`{"name":"good","kind":"tcp","address":"tcp://10.0.0.9:2376","tlsCa":"CA","tlsCert":"CERT","tlsKey":"KEY"}`); code != http.StatusOK {
+		t.Errorf("a valid tcp host → %d, want 200", code)
 	}
 }

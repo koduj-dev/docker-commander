@@ -32,13 +32,15 @@ type Host struct {
 	// enabling the host does not clear it: editing its connection settings to
 	// a dialable address (UpdateHost) does, or deleting it.
 	Quarantine string
-	CreatedAt  time.Time
+	// QuarantineCode says why, as one of the Quarantine* codes.
+	QuarantineCode string
+	CreatedAt      time.Time
 }
 
 // ListHosts returns all configured hosts ordered by name.
 func (s *Store) ListHosts(ctx context.Context) ([]Host, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, kind, address, tls_ca, tls_cert, tls_key, host_key, alert_email, disabled, quarantine, created_at
+		SELECT id, name, kind, address, tls_ca, tls_cert, tls_key, host_key, alert_email, disabled, quarantine, quarantine_code, created_at
 		FROM hosts ORDER BY name`)
 	if err != nil {
 		return nil, err
@@ -50,7 +52,7 @@ func (s *Store) ListHosts(ctx context.Context) ([]Host, error) {
 		var h Host
 		var created string
 		var disabled int
-		if err := rows.Scan(&h.ID, &h.Name, &h.Kind, &h.Address, &h.TLSCA, &h.TLSCert, &h.TLSKey, &h.HostKey, &h.AlertEmail, &disabled, &h.Quarantine, &created); err != nil {
+		if err := rows.Scan(&h.ID, &h.Name, &h.Kind, &h.Address, &h.TLSCA, &h.TLSCert, &h.TLSKey, &h.HostKey, &h.AlertEmail, &disabled, &h.Quarantine, &h.QuarantineCode, &created); err != nil {
 			return nil, err
 		}
 		h.Disabled = disabled != 0
@@ -67,9 +69,9 @@ func (s *Store) HostByID(ctx context.Context, id int64) (*Host, error) {
 	var created string
 	var disabled int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, name, kind, address, tls_ca, tls_cert, tls_key, host_key, alert_email, disabled, quarantine, created_at
+		SELECT id, name, kind, address, tls_ca, tls_cert, tls_key, host_key, alert_email, disabled, quarantine, quarantine_code, created_at
 		FROM hosts WHERE id = ?`, id).
-		Scan(&h.ID, &h.Name, &h.Kind, &h.Address, &h.TLSCA, &h.TLSCert, &h.TLSKey, &h.HostKey, &h.AlertEmail, &disabled, &h.Quarantine, &created)
+		Scan(&h.ID, &h.Name, &h.Kind, &h.Address, &h.TLSCA, &h.TLSCert, &h.TLSKey, &h.HostKey, &h.AlertEmail, &disabled, &h.Quarantine, &h.QuarantineCode, &created)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -111,9 +113,9 @@ func (s *Store) insertHost(ctx context.Context, h *Host) (int64, error) {
 		key = enc
 	}
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO hosts (name, kind, address, tls_ca, tls_cert, tls_key, alert_email, disabled, quarantine, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		h.Name, h.Kind, h.Address, h.TLSCA, h.TLSCert, key, h.AlertEmail, boolToInt(h.Disabled), h.Quarantine,
+		INSERT INTO hosts (name, kind, address, tls_ca, tls_cert, tls_key, alert_email, disabled, quarantine, quarantine_code, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		h.Name, h.Kind, h.Address, h.TLSCA, h.TLSCert, key, h.AlertEmail, boolToInt(h.Disabled), h.Quarantine, h.QuarantineCode,
 		time.Now().UTC().Format(time.RFC3339))
 	if err != nil {
 		return 0, err
@@ -191,25 +193,105 @@ func (s *Store) SetHostDisabled(ctx context.Context, id int64, disabled bool) er
 	return err
 }
 
-// HostConnection is a tcp host's connection settings, replaced as a whole.
+// HostConnection is a tcp host's connection settings.
 type HostConnection struct {
 	Address, TLSCA, TLSCert, TLSKey string
+}
+
+// UsesTLS reports whether a client built from c speaks TLS: it does with a CA
+// or a client certificate (see the docker package's buildPlainClient).
+func (c HostConnection) UsesTLS() bool { return c.TLSCA != "" || c.TLSCert != "" }
+
+// ConnectionPatch changes some of a tcp host's connection settings; nil fields
+// keep their current value.
+type ConnectionPatch struct {
+	Address, TLSCA, TLSCert, TLSKey *string
 }
 
 // HostUpdate is a partial change to a host; nil fields are left as they are.
 type HostUpdate struct {
 	AlertEmail *string
 	Disabled   *bool
-	Connection *HostConnection
+	Connection *ConnectionPatch
 }
 
-// ErrUndialableAddress refuses connection settings whose address is not a
-// unix:// socket path or a tcp://host:port URL.
-var ErrUndialableAddress = errors.New("the address must be unix:///path/to.sock or tcp://host:port")
+// HostUpdateResult reports what a connection change did: the settings before
+// and after (read and written inside the update's transaction) and whether it
+// lifted a quarantine.
+type HostUpdateResult struct {
+	Old, New HostConnection
+	Lifted   bool
+}
+
+// ErrInvalidConnection refuses connection settings a tcp host can't use. The
+// message says why; it is safe to show the caller.
+var ErrInvalidConnection = errors.New("invalid connection settings")
+
+// ErrNotTCPHost refuses a connection change to a host that isn't kind tcp: an
+// ssh host's pinned key belongs to its address, and the local host never uses
+// a stored address.
+var ErrNotTCPHost = errors.New("only a tcp host's connection settings can be edited; delete and add an ssh host again")
 
 // DialableDockerAddress reports whether addr is a unix:// socket path or a
 // tcp://host:port URL — what a tcp host's client can dial.
 func DialableDockerAddress(addr string) bool { return dialableDockerAddress(addr) }
+
+// ValidateTCPAddress checks an address for a tcp host: unix:///path/to.sock or
+// tcp://host:port, with no credentials, query or fragment (none of them mean
+// anything to the Docker client, and credentials would end up in the audit log
+// and the host list).
+func ValidateTCPAddress(addr string) error {
+	if !dialableDockerAddress(addr) {
+		return fmt.Errorf("%w: the address must be unix:///path/to.sock or tcp://host:port", ErrInvalidConnection)
+	}
+	u, _ := url.Parse(addr) // parsed by dialableDockerAddress
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(addr, "#") {
+		return fmt.Errorf("%w: the address can't carry a user, password, query or fragment", ErrInvalidConnection)
+	}
+	return nil
+}
+
+// ValidateTLSPair refuses a client certificate without its key or a key
+// without its certificate.
+func ValidateTLSPair(cert, key string) error {
+	if (cert == "") != (key == "") {
+		return fmt.Errorf("%w: a client certificate and its key go together; give both or neither", ErrInvalidConnection)
+	}
+	return nil
+}
+
+// RedactAddress drops any user/password from an address before it is shown or
+// logged. Addresses are validated without them now, but an older row may hold
+// one.
+func RedactAddress(addr string) string {
+	u, err := url.Parse(addr)
+	if err != nil || u.User == nil {
+		return addr
+	}
+	u.User = nil
+	return u.String()
+}
+
+// liftsQuarantine says whether new connection settings resolve the reason a
+// host was quarantined for.
+//
+//   - bad-address: the address could not be dialled; a dialable one fixes it.
+//   - no-tls: the address was always dialable, but the TLS came from the
+//     environment. Only settings that really make the client speak TLS fix it;
+//     re-saving the address, or adding just a key, would still dial plain HTTP.
+//   - anything else (unknown, e.g. written by hand): both conditions.
+func liftsQuarantine(code string, c HostConnection) bool {
+	if !dialableDockerAddress(c.Address) {
+		return false
+	}
+	switch code {
+	case QuarantineBadAddress:
+		return true
+	default: // QuarantineNoTLS and unknown codes
+		// The certificate/key pairing is already enforced (ValidateTLSPair).
+		return c.UsesTLS()
+	}
+}
 
 // hostUpdateBetween is a test seam: called inside UpdateHost's transaction after
 // the connection settings are written and before the other fields are. nil in
@@ -217,61 +299,85 @@ func DialableDockerAddress(addr string) bool { return dialableDockerAddress(addr
 var hostUpdateBetween func() error
 
 // UpdateHost applies upd in ONE transaction, so a failure part way leaves the
-// host as it was rather than repointed but otherwise unchanged.
+// host as it was rather than repointed but otherwise unchanged. A connection
+// patch is merged with the row as read inside that transaction, so two admins
+// editing different fields at once don't revert each other.
 //
-// New connection settings lift a quarantine (Host.Quarantine) in the same
-// statement — they are what the quarantine was waiting for — but only when the
-// address is dialable: TLS settings alone don't fix a host quarantined for an
-// address it can't dial. lifted reports whether a quarantine was lifted. The
-// TLS key is encrypted at rest, as in CreateHost.
-func (s *Store) UpdateHost(ctx context.Context, id int64, upd HostUpdate) (lifted bool, err error) {
+// A connection change must be valid (ValidateTCPAddress for a new address,
+// ValidateTLSPair for the result) and is refused for a host that isn't kind
+// tcp. It lifts a quarantine (Host.Quarantine) in the same statement when the
+// new settings resolve its reason (see liftsQuarantine). The TLS key is
+// encrypted at rest, as in CreateHost.
+func (s *Store) UpdateHost(ctx context.Context, id int64, upd HostUpdate) (HostUpdateResult, error) {
+	var res HostUpdateResult
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, err
+		return res, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var quarantine string
-	err = tx.QueryRowContext(ctx, `SELECT quarantine FROM hosts WHERE id = ?`, id).Scan(&quarantine)
+	var cur Host
+	err = tx.QueryRowContext(ctx,
+		`SELECT kind, address, tls_ca, tls_cert, tls_key, quarantine, quarantine_code FROM hosts WHERE id = ?`, id).
+		Scan(&cur.Kind, &cur.Address, &cur.TLSCA, &cur.TLSCert, &cur.TLSKey, &cur.Quarantine, &cur.QuarantineCode)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, ErrNotFound
+		return res, ErrNotFound
 	}
 	if err != nil {
-		return false, err
+		return res, err
 	}
-	if c := upd.Connection; c != nil {
+	s.decryptHostKey(&cur)
+	if p := upd.Connection; p != nil {
+		if cur.Kind != "tcp" {
+			return res, ErrNotTCPHost
+		}
+		res.Old = HostConnection{Address: cur.Address, TLSCA: cur.TLSCA, TLSCert: cur.TLSCert, TLSKey: cur.TLSKey}
+		c := res.Old
+		for _, f := range []struct{ in, out *string }{{p.Address, &c.Address}, {p.TLSCA, &c.TLSCA}, {p.TLSCert, &c.TLSCert}, {p.TLSKey, &c.TLSKey}} {
+			if f.in != nil {
+				*f.out = *f.in
+			}
+		}
+		if p.Address != nil {
+			if err := ValidateTCPAddress(c.Address); err != nil {
+				return res, err
+			}
+		}
+		if err := ValidateTLSPair(c.TLSCert, c.TLSKey); err != nil {
+			return res, err
+		}
+		quarantine, code := cur.Quarantine, cur.QuarantineCode
+		if quarantine != "" && liftsQuarantine(code, c) {
+			quarantine, code, res.Lifted = "", "", true
+		}
 		key := c.TLSKey
 		if key != "" && s.cipher != nil {
 			if key, err = s.cipher.Encrypt(key); err != nil {
-				return false, err
+				return res, err
 			}
 		}
-		lift := quarantine != "" && dialableDockerAddress(c.Address)
-		if lift {
-			quarantine = ""
-		}
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE hosts SET address = ?, tls_ca = ?, tls_cert = ?, tls_key = ?, quarantine = ? WHERE id = ?`,
-			c.Address, c.TLSCA, c.TLSCert, key, quarantine, id); err != nil {
-			return false, err
+			`UPDATE hosts SET address = ?, tls_ca = ?, tls_cert = ?, tls_key = ?, quarantine = ?, quarantine_code = ? WHERE id = ?`,
+			c.Address, c.TLSCA, c.TLSCert, key, quarantine, code, id); err != nil {
+			return res, err
 		}
-		lifted = lift
+		res.New = c
 		if hostUpdateBetween != nil {
 			if err := hostUpdateBetween(); err != nil {
-				return false, err
+				return res, err
 			}
 		}
 	}
 	if upd.AlertEmail != nil {
 		if _, err := tx.ExecContext(ctx, `UPDATE hosts SET alert_email = ? WHERE id = ?`, *upd.AlertEmail, id); err != nil {
-			return false, err
+			return res, err
 		}
 	}
 	if upd.Disabled != nil {
 		if _, err := tx.ExecContext(ctx, `UPDATE hosts SET disabled = ? WHERE id = ?`, boolToInt(*upd.Disabled), id); err != nil {
-			return false, err
+			return res, err
 		}
 	}
-	return lifted, tx.Commit()
+	return res, tx.Commit()
 }
 
 // DeleteHost removes a host by ID.
@@ -300,6 +406,13 @@ func (s *Store) EnsureLocalHost(ctx context.Context) error {
 	_, err := s.insertHost(ctx, &Host{Name: "local", Kind: "local"})
 	return err
 }
+
+// Quarantine codes (Host.QuarantineCode): why a host was quarantined, so a
+// later edit can tell whether it fixes that (see liftsQuarantine).
+const (
+	QuarantineNoTLS      = "no-tls"
+	QuarantineBadAddress = "bad-address"
+)
 
 // Quarantine reasons set by MigrateStrayLocalHosts.
 const (
@@ -375,7 +488,7 @@ func (s *Store) MigrateStrayLocalHosts(ctx context.Context, envTLS bool) ([]stri
 	var out []string
 	for _, h := range found {
 		if envTLS && strings.HasPrefix(h.addr, "tcp://") && dialableDockerAddress(h.addr) {
-			if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp', disabled = 1, quarantine = ? WHERE id = ?`, quarantineNoTLS, h.id); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp', disabled = 1, quarantine = ?, quarantine_code = ? WHERE id = ?`, quarantineNoTLS, QuarantineNoTLS, h.id); err != nil {
 				return nil, err
 			}
 			out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q, reached with the TLS settings in DOCKER_TLS_VERIFY/DOCKER_CERT_PATH; converted to a tcp host and QUARANTINED so it is never dialled without TLS — edit its connection settings to add its CA, certificate and key, or delete it", h.id, h.name, h.addr))
@@ -388,7 +501,7 @@ func (s *Store) MigrateStrayLocalHosts(ctx context.Context, envTLS bool) ([]stri
 			out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q; converted to a tcp host with that address", h.id, h.name, h.addr))
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp', disabled = 1, quarantine = ? WHERE id = ?`, quarantineBadAddress, h.id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp', disabled = 1, quarantine = ?, quarantine_code = ? WHERE id = ?`, quarantineBadAddress, QuarantineBadAddress, h.id); err != nil {
 			return nil, err
 		}
 		out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q, which is not a unix:// or tcp:// URL; converted to a tcp host and QUARANTINED — edit its address, or delete it", h.id, h.name, h.addr))

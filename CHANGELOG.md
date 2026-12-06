@@ -26,10 +26,12 @@ All notable changes to Docker Commander are documented here. The format follows
   reaching the same daemon; one with any other address, or a `tcp://` one
   while Docker TLS settings are in the environment, is converted and
   quarantined: Docker Commander makes no connection to it and the monitor
-  doesn't watch it until an admin edits its connection settings to a dialable
-  address (a TCP host's address and TLS settings can now be changed in place
-  through the API, admin only and audited) or deletes it. A recovery bundle
-  keeps the quarantine.
+  doesn't watch it until an admin edits its connection settings so they fix
+  the reason (a dialable address, or TLS of its own) or deletes it. A TCP
+  host's address and TLS settings can now be changed in place through the API,
+  admin only and audited. A recovery bundle keeps the quarantine. Adding or
+  editing a TCP host refuses an address with a user, password, query or
+  fragment, and a client certificate without its key.
   Maintenance windows that cover the local host are listed in the log for
   review, and an address stored on the local host itself is reported by the
   diagnostics. Disabling or deleting the local host, which every user shares,

@@ -167,31 +167,75 @@ func TestMigrateStrayLocalHosts_EnvTLSDisablesTCP(t *testing.T) {
 		t.Errorf("unix socket row = kind %q disabled %v; want an enabled tcp host", h.Kind, h.Disabled)
 	}
 
+	if h.QuarantineCode != QuarantineNoTLS {
+		t.Errorf("quarantine code = %q, want %q", h.QuarantineCode, QuarantineNoTLS)
+	}
+
 	// Enabling it again, or changing its alert email, must not lift the
 	// quarantine: that would dial the daemon in plain HTTP after all.
 	enable, email := false, "ops@example.test"
-	if lifted, err := s.UpdateHost(ctx, tlsRow, HostUpdate{Disabled: &enable, AlertEmail: &email}); err != nil || lifted {
-		t.Fatalf("enable + email = lifted %v, %v", lifted, err)
+	if res, err := s.UpdateHost(ctx, tlsRow, HostUpdate{Disabled: &enable, AlertEmail: &email}); err != nil || res.Lifted {
+		t.Fatalf("enable + email = %+v, %v", res, err)
 	}
 	if h, _ := s.HostByID(ctx, tlsRow); h.Quarantine == "" || h.Disabled || h.AlertEmail != email {
 		t.Errorf("SECURITY: enable/email edit = %+v; want applied and still quarantined", h)
-	}
-	// New connection settings with a dialable address do, in the same update.
-	lifted, err := s.UpdateHost(ctx, tlsRow, HostUpdate{Connection: &HostConnection{Address: "tcp://10.0.0.5:2376", TLSCA: "CA", TLSCert: "CERT", TLSKey: "KEY"}})
-	if err != nil || !lifted {
-		t.Fatalf("connection edit = lifted %v, %v", lifted, err)
-	}
-	h, _ = s.HostByID(ctx, tlsRow)
-	if h.Quarantine != "" || h.TLSCA != "CA" || h.TLSKey != "KEY" {
-		t.Errorf("connection edit = %+v; want quarantine lifted and settings stored", h)
 	}
 	if _, err := s.UpdateHost(ctx, 999999, HostUpdate{AlertEmail: &email}); err != ErrNotFound {
 		t.Errorf("edit of a missing host = %v, want ErrNotFound", err)
 	}
 }
 
+func strp(s string) *string { return &s }
+
+// A host quarantined because its TLS came from the environment has a perfectly
+// dialable tcp:// address and no TLS of its own. Only settings that make the
+// client speak TLS lift it: re-saving the address, clearing the CA or adding
+// just a key would still dial plain HTTP. Uses the real migrated row shape.
+func TestUpdateHost_NoTLSQuarantineNeedsRealTLS(t *testing.T) {
+	s, ctx := newStore(t)
+	if err := s.EnsureLocalHost(ctx); err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.db.ExecContext(ctx, `INSERT INTO hosts (name, kind, address, created_at) VALUES ('tls', 'local', 'tcp://10.0.0.5:2376', '2026-01-01T00:00:00Z')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := res.LastInsertId()
+	if _, err := s.MigrateStrayLocalHosts(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if h, _ := s.HostByID(ctx, id); h.Kind != "tcp" || h.TLSCA != "" || h.TLSCert != "" || h.Quarantine == "" {
+		t.Fatalf("fixture is not the migrated shape: %+v", h)
+	}
+	for name, p := range map[string]ConnectionPatch{
+		"same address": {Address: strp("tcp://10.0.0.5:2376")},
+		"empty CA":     {TLSCA: strp("")},
+		"new address":  {Address: strp("tcp://10.0.0.7:2376")},
+	} {
+		r, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &p})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if h, _ := s.HostByID(ctx, id); r.Lifted || h.Quarantine == "" {
+			t.Errorf("SECURITY: %s lifted a no-TLS quarantine while the host still dials plain HTTP (%+v)", name, h)
+		}
+	}
+	// A key alone is refused outright (no certificate to go with it).
+	if _, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &ConnectionPatch{TLSKey: strp("K")}}); !errors.Is(err, ErrInvalidConnection) {
+		t.Errorf("a key without a certificate = %v, want ErrInvalidConnection", err)
+	}
+	// CA + client certificate + key: TLS, lifted.
+	r, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &ConnectionPatch{TLSCA: strp("CA"), TLSCert: strp("CERT"), TLSKey: strp("KEY")}})
+	if err != nil || !r.Lifted {
+		t.Fatalf("real TLS settings = %+v, %v; want lifted", r, err)
+	}
+	if h, _ := s.HostByID(ctx, id); h.Quarantine != "" || h.QuarantineCode != "" || h.TLSKey != "KEY" {
+		t.Errorf("after lifting: %+v", h)
+	}
+}
+
 // A host quarantined for an address it can't dial stays quarantined when only
-// its TLS settings change; a dialable address lifts it.
+// its TLS settings change; a dialable address lifts it, with or without TLS.
 func TestUpdateHost_UndialableAddressKeepsQuarantine(t *testing.T) {
 	s, ctx := newStore(t)
 	if err := s.EnsureLocalHost(ctx); err != nil {
@@ -205,15 +249,74 @@ func TestUpdateHost_UndialableAddressKeepsQuarantine(t *testing.T) {
 	if _, err := s.MigrateStrayLocalHosts(ctx, false); err != nil {
 		t.Fatal(err)
 	}
-	lifted, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &HostConnection{Address: "ssh://admin@10.0.0.6", TLSCA: "CA"}})
+	r, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &ConnectionPatch{TLSCA: strp("CA")}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h, _ := s.HostByID(ctx, id); lifted || h.Quarantine == "" {
-		t.Fatalf("SECURITY: a TLS-only edit lifted the quarantine of an undialable host (lifted=%v, %+v)", lifted, h)
+	if h, _ := s.HostByID(ctx, id); r.Lifted || h.Quarantine == "" {
+		t.Fatalf("SECURITY: a TLS-only edit lifted the quarantine of an undialable host (%+v, %+v)", r, h)
 	}
-	if lifted, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &HostConnection{Address: "tcp://10.0.0.6:2375"}}); err != nil || !lifted {
-		t.Fatalf("a dialable address must lift it: lifted %v, %v", lifted, err)
+	if r, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &ConnectionPatch{Address: strp("tcp://10.0.0.6:2375")}}); err != nil || !r.Lifted {
+		t.Fatalf("a dialable address must lift it: %+v, %v", r, err)
+	}
+}
+
+// Connection settings a tcp host can't use are refused: credentials, query or
+// fragment in the address, a certificate without its key, a non-tcp host.
+func TestUpdateHost_ValidatesConnection(t *testing.T) {
+	s, ctx := newStore(t)
+	id, err := s.CreateHost(ctx, &Host{Name: "box", Kind: "tcp", Address: "tcp://10.0.0.5:2376"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []ConnectionPatch{
+		{Address: strp("tcp://user:pass@10.0.0.5:2376")},
+		{Address: strp("tcp://10.0.0.5:2376?x=1")},
+		{Address: strp("tcp://10.0.0.5:2376#frag")},
+		{Address: strp("tcp://10.0.0.5:2376#")},
+		{Address: strp("ssh://admin@10.0.0.5")},
+		{TLSCert: strp("CERT")},
+		{TLSKey: strp("KEY")},
+	} {
+		if _, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &p}); !errors.Is(err, ErrInvalidConnection) {
+			t.Errorf("%+v = %v, want ErrInvalidConnection", p, err)
+		}
+	}
+	if h, _ := s.HostByID(ctx, id); h.Address != "tcp://10.0.0.5:2376" || h.TLSCert != "" || h.TLSKey != "" {
+		t.Fatalf("a refused edit changed the host: %+v", h)
+	}
+	ssh, err := s.CreateHost(ctx, &Host{Name: "s", Kind: "ssh", Address: "deploy@box"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateHost(ctx, ssh, HostUpdate{Connection: &ConnectionPatch{TLSCA: strp("CA")}}); !errors.Is(err, ErrNotTCPHost) {
+		t.Errorf("an ssh host's connection edit = %v, want ErrNotTCPHost", err)
+	}
+	if got := RedactAddress("tcp://user:pass@10.0.0.5:2376"); got != "tcp://10.0.0.5:2376" {
+		t.Errorf("RedactAddress = %q", got)
+	}
+}
+
+// Omitted fields are merged with the row read inside the transaction, so an
+// edit of one field doesn't write back another field's stale value.
+func TestUpdateHost_MergesOmittedFieldsFromCurrentRow(t *testing.T) {
+	s, ctx := newStore(t)
+	id, err := s.CreateHost(ctx, &Host{Name: "box", Kind: "tcp", Address: "tcp://10.0.0.5:2376"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &ConnectionPatch{TLSCA: strp("CA")}}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &ConnectionPatch{Address: strp("tcp://10.0.0.6:2376")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Old.TLSCA != "CA" || r.New.TLSCA != "CA" || r.Old.Address != "tcp://10.0.0.5:2376" {
+		t.Errorf("result = %+v; want old/new from the current row", r)
+	}
+	if h, _ := s.HostByID(ctx, id); h.TLSCA != "CA" || h.Address != "tcp://10.0.0.6:2376" {
+		t.Errorf("an address edit reverted the CA: %+v", h)
 	}
 }
 
@@ -228,7 +331,7 @@ func TestUpdateHost_FailureLeavesHostUnchanged(t *testing.T) {
 	hostUpdateBetween = func() error { return errors.New("injected failure") }
 	t.Cleanup(func() { hostUpdateBetween = nil })
 	email := "ops@example.test"
-	if _, err := s.UpdateHost(ctx, id, HostUpdate{AlertEmail: &email, Connection: &HostConnection{Address: "tcp://10.9.9.9:2375"}}); err == nil {
+	if _, err := s.UpdateHost(ctx, id, HostUpdate{AlertEmail: &email, Connection: &ConnectionPatch{Address: strp("tcp://10.9.9.9:2375")}}); err == nil {
 		t.Fatal("expected the injected failure")
 	}
 	h, _ := s.HostByID(ctx, id)

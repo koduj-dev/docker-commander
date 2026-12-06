@@ -37,7 +37,18 @@ func (s *Server) handleCreateHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch b.Kind {
-	case "tcp", "ssh":
+	case "tcp":
+		// The same rules as editing one: a dialable address without
+		// credentials, query or fragment, and a certificate with its key.
+		if err := store.ValidateTCPAddress(b.Address); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := store.ValidateTLSPair(b.TLSCert, b.TLSKey); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	case "ssh":
 		if b.Address == "" {
 			writeErr(w, http.StatusBadRequest, "address is required for tcp/ssh hosts")
 			return
@@ -140,7 +151,6 @@ func (s *Server) handleUpdateHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	upd := store.HostUpdate{AlertEmail: b.AlertEmail, Disabled: b.Disabled}
-	var old *store.Host
 	if b.Address != nil || b.TLSCA != nil || b.TLSCert != nil || b.TLSKey != nil {
 		// Admin only. Repointing a host keeps its id, so every project on it,
 		// and every user's deploys there, follow the new address: a non-admin
@@ -151,36 +161,19 @@ func (s *Server) handleUpdateHost(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusForbidden, "only an admin can change a host's connection settings")
 			return
 		}
-		h, err := s.store.HostByID(r.Context(), id)
-		if err != nil {
-			writeErr(w, http.StatusNotFound, "host not found")
-			return
-		}
-		if h.Kind != "tcp" {
-			// An ssh host's pinned key belongs to its address, and the local
-			// host never uses a stored address.
-			writeErr(w, http.StatusBadRequest, "only a tcp host's connection settings can be edited; delete and add an ssh host again")
-			return
-		}
-		c := store.HostConnection{Address: h.Address, TLSCA: h.TLSCA, TLSCert: h.TLSCert, TLSKey: h.TLSKey}
-		for _, f := range []struct{ in, out *string }{{b.Address, &c.Address}, {b.TLSCA, &c.TLSCA}, {b.TLSCert, &c.TLSCert}, {b.TLSKey, &c.TLSKey}} {
-			if f.in != nil {
-				*f.out = *f.in
-			}
-		}
-		if b.Address != nil && !store.DialableDockerAddress(c.Address) {
-			writeErr(w, http.StatusBadRequest, store.ErrUndialableAddress.Error())
-			return
-		}
-		upd.Connection = &c
-		old = h
+		// Merged with the current row, validated and written inside the
+		// store's transaction.
+		upd.Connection = &store.ConnectionPatch{Address: b.Address, TLSCA: b.TLSCA, TLSCert: b.TLSCert, TLSKey: b.TLSKey}
 	}
-	lifted, err := s.store.UpdateHost(r.Context(), id, upd)
-	if errors.Is(err, store.ErrNotFound) {
+	res, err := s.store.UpdateHost(r.Context(), id, upd)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "host not found")
 		return
-	}
-	if err != nil {
+	case errors.Is(err, store.ErrNotTCPHost), errors.Is(err, store.ErrInvalidConnection):
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	case err != nil:
 		writeErr(w, http.StatusInternalServerError, "could not update host")
 		return
 	}
@@ -191,7 +184,7 @@ func (s *Server) handleUpdateHost(w http.ResponseWriter, r *http.Request) {
 		s.docker.Disconnect(id)
 	}
 	if upd.Connection != nil {
-		s.auditOn(r, id, "host.connection", chi.URLParam(r, "id"), connectionAuditDetail(old, *upd.Connection, lifted))
+		s.auditOn(r, id, "host.connection", chi.URLParam(r, "id"), connectionAuditDetail(res))
 	}
 	if b.AlertEmail != nil {
 		s.auditOn(r, hostIDParam(r), "host.update", chi.URLParam(r, "id"), *b.AlertEmail)
@@ -207,15 +200,15 @@ func (s *Server) handleUpdateHost(w http.ResponseWriter, r *http.Request) {
 }
 
 // connectionAuditDetail says what a connection edit changed: the old and new
-// address, which TLS fields changed (never their values) and whether a
-// quarantine was lifted.
-func connectionAuditDetail(old *store.Host, c store.HostConnection, lifted bool) string {
-	d := "address " + old.Address + " -> " + c.Address
+// address (without any user/password an old row may hold), which TLS fields
+// changed (never their values) and whether a quarantine was lifted.
+func connectionAuditDetail(res store.HostUpdateResult) string {
+	d := "address " + store.RedactAddress(res.Old.Address) + " -> " + store.RedactAddress(res.New.Address)
 	var tls []string
 	for _, f := range []struct {
 		name     string
 		was, now string
-	}{{"ca", old.TLSCA, c.TLSCA}, {"cert", old.TLSCert, c.TLSCert}, {"key", old.TLSKey, c.TLSKey}} {
+	}{{"ca", res.Old.TLSCA, res.New.TLSCA}, {"cert", res.Old.TLSCert, res.New.TLSCert}, {"key", res.Old.TLSKey, res.New.TLSKey}} {
 		if f.was != f.now {
 			tls = append(tls, f.name)
 		}
@@ -225,7 +218,7 @@ func connectionAuditDetail(old *store.Host, c store.HostConnection, lifted bool)
 	} else {
 		d += "; TLS unchanged"
 	}
-	if lifted {
+	if res.Lifted {
 		d += "; quarantine lifted"
 	}
 	return d

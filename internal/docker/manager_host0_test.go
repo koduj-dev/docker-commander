@@ -80,7 +80,7 @@ func TestPentestQuarantinedHostIsNeverDialled(t *testing.T) {
 	}
 	// Only the startup migration quarantines a host; set the column the way it
 	// does.
-	setHostQuarantine(t, dbPath, id, "needs its TLS certificates")
+	setHostQuarantine(t, dbPath, id, "address can not be dialled", store.QuarantineBadAddress)
 	m := NewManager(st)
 	t.Cleanup(m.Close)
 	built := 0
@@ -108,7 +108,8 @@ func TestPentestQuarantinedHostIsNeverDialled(t *testing.T) {
 	}
 
 	// New connection settings lift the quarantine, and the host dials again.
-	if _, err := m.store.UpdateHost(t.Context(), id, store.HostUpdate{Connection: &store.HostConnection{Address: "tcp://10.255.255.1:2375"}}); err != nil {
+	addr := "tcp://10.255.255.1:2375"
+	if _, err := m.store.UpdateHost(t.Context(), id, store.HostUpdate{Connection: &store.ConnectionPatch{Address: &addr}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.Client(t.Context(), id); err != nil || built != 1 {
@@ -128,14 +129,14 @@ func TestPentestQuarantinedHostIsNeverDialled(t *testing.T) {
 
 // setHostQuarantine writes hosts.quarantine directly, as
 // store.MigrateStrayLocalHosts does at startup (nothing else sets it).
-func setHostQuarantine(t *testing.T, dbPath string, id int64, reason string) {
+func setHostQuarantine(t *testing.T, dbPath string, id int64, reason, code string) {
 	t.Helper()
 	db, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.ExecContext(t.Context(), `UPDATE hosts SET quarantine = ? WHERE id = ?`, reason, id); err != nil {
+	if _, err := db.ExecContext(t.Context(), `UPDATE hosts SET quarantine = ?, quarantine_code = ? WHERE id = ?`, reason, code, id); err != nil {
 		t.Fatal(err)
 	}
 }

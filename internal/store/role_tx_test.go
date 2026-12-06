@@ -284,6 +284,6 @@ func TestDeleteRole_AllOrNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	if n != 0 {
-		t.Errorf("SECURITY: %d role_sections rows outlived their role (a role reusing the id would inherit them)", n)
+		t.Errorf("%d role_sections rows outlived their role", n)
 	}
 }

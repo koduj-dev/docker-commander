@@ -436,7 +436,7 @@ func TestRecoveryExportImport_DisabledHostRoundTrip(t *testing.T) {
 func TestRecoveryExportImport_QuarantineRoundTrip(t *testing.T) {
 	srv, admin := newRecoveryServer(t)
 	ctx := context.Background()
-	if _, err := srv.store.CreateHost(ctx, &store.Host{Name: "q", Kind: "tcp", Address: "tcp://10.0.0.9:2376", Disabled: true, Quarantine: "needs its certificates"}); err != nil {
+	if _, err := srv.store.CreateHost(ctx, &store.Host{Name: "q", Kind: "tcp", Address: "tcp://10.0.0.9:2376", Disabled: true, Quarantine: "needs its certificates", QuarantineCode: store.QuarantineNoTLS}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := srv.store.CreateHost(ctx, &store.Host{Name: "fine", Kind: "tcp", Address: "tcp://10.0.0.8:2375"}); err != nil {
@@ -461,6 +461,9 @@ func TestRecoveryExportImport_QuarantineRoundTrip(t *testing.T) {
 			seen++
 			if h.Quarantine != "needs its certificates" {
 				t.Errorf("SECURITY: a quarantined host was restored as %q (dialable)", h.Quarantine)
+			}
+			if h.QuarantineCode != store.QuarantineNoTLS {
+				t.Errorf("quarantine code restored as %q; an edit could then lift it without real TLS", h.QuarantineCode)
 			}
 		case "fine":
 			seen++

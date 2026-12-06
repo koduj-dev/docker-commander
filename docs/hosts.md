@@ -57,21 +57,32 @@ A quarantined host is also disabled, but quarantine goes further: Docker
 Commander makes **no connection to it at all**, for the dashboard, deploys or
 anything else, and every attempt fails with the reason. The monitor does not
 watch it either. Enabling it, or changing its alert email, does not lift the
-quarantine. Editing its connection settings does, as long as the resulting
-address is one Docker Commander can dial (`unix:///path/to.sock` or
-`tcp://host:port`): `PATCH /api/hosts/{id}` with `address`, `tlsCa`, `tlsCert`
-and/or `tlsKey` (fields left out keep their value). Adding certificates alone
-doesn't lift the quarantine of a host whose address can't be dialled. The host
-keeps its id, so its projects stay attached. Deleting it works too. The host
-list in the API carries the reason as `quarantine`. The Hosts page doesn't show
-the quarantine or offer this edit yet; for now it's done through the API.
+quarantine. Editing its connection settings does, once they fix what it was
+quarantined for: `PATCH /api/hosts/{id}` with `address`, `tlsCa`, `tlsCert`
+and/or `tlsKey` (fields left out keep their value).
+
+- Quarantined for an address that can't be dialled: a new
+  `unix:///path/to.sock` or `tcp://host:port` address lifts it. Adding
+  certificates alone does not.
+- Quarantined because its TLS came from the environment: only settings that
+  make it connect with TLS lift it, that is a CA and/or a client certificate
+  (with its key). Saving the same address again, or clearing the CA, leaves it
+  connecting in plain HTTP, so it stays quarantined.
+
+The host keeps its id, so its projects stay attached. Deleting it works too.
+The host list in the API carries the reason as `quarantine`. The Hosts page
+doesn't show the quarantine or offer this edit yet; for now it's done through
+the API.
 
 Editing a host's connection settings is possible for TCP hosts only (an SSH
 host's trusted key belongs to its address) and is **admin only**: the host keeps
-its id, so its projects and every user's deploys follow the new address. The new
-address must be `unix:///path/to.sock` or `tcp://host:port`. The audit log
-records the old and new address, which TLS fields changed (never their values)
-and whether a quarantine was lifted (`host.connection`).
+its id, so its projects and every user's deploys follow the new address. The
+same rules apply when adding a TCP host: the address must be
+`unix:///path/to.sock` or `tcp://host:port`, without a user, password, query or
+fragment, and a client certificate comes with its key (both or neither). The
+audit log records the old and new address (any stored user and password left
+out), which TLS fields changed (never their values) and whether a quarantine
+was lifted (`host.connection`).
 
 Each conversion is written to the log (`hosts: host N (…) was a local host…`).
 A converted host is no longer the shared local host, so users whose role is
