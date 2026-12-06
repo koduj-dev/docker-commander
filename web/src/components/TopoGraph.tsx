@@ -154,7 +154,8 @@ function layout(topo: Topo, filters: TopoFilters): { nodes: Node[]; edges: Edge[
 
 // ---- Component --------------------------------------------------------------
 
-const FIT = { minZoom: 0.2, maxZoom: 1.2, padding: 0.15 };
+// xyflow 13 reads a bare number as pixels; "6%" matches the legacy 0.15 units.
+const FIT = { minZoom: 0.2, maxZoom: 1.2, padding: "6%" as const };
 
 // TopoGraph renders the container↔network graph with React Flow. Used by the
 // Topology page and the Networks detail modal so both share one look.
@@ -198,6 +199,8 @@ export function TopoGraph({ topo, filters, onContainerClick, minimap = true }: {
       fitView
       fitViewOptions={FIT}
       proOptions={{ hideAttribution: true }}
+      // The UI is dark-only; xyflow 13 otherwise follows the OS color scheme.
+      forceColorMode="dark"
       minZoom={0.15}
     >
       <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="#243047" />

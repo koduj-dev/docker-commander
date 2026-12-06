@@ -199,6 +199,14 @@ against `~/.ssh/known_hosts`:
   refused as a possible **man-in-the-middle**. Re-trust only if you changed the
   host deliberately.
 
+The same rule applies to project deploys, builds and scans on the host. Those
+run the `docker compose` / `docker` CLI, which connects with the system `ssh`
+client; when a key is trusted here, Docker Commander hands that client a
+private `known_hosts` holding only that key, so a key trusted in the UI works
+without editing `~/.ssh/known_hosts`, and a stale entry there doesn't get in
+the way. Without a trusted key, the system `ssh` and `~/.ssh/known_hosts`
+decide. On Windows the CLI always uses `known_hosts`.
+
 Remote alerting and metrics work without extra setup: the engine watches every
 configured host, and alerts say which host they came from. Don't put a remote
 host into use until its host key is verified.

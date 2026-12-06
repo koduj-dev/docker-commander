@@ -75,7 +75,7 @@ jobs:
       #   cosign verify-blob --bundle SHA256SUMS.bundle \
       #     --certificate-identity-regexp '^https://github\.com/koduj-dev/docker-commander/\.github/workflows/release\.yml@refs/tags/v' \
       #     --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign SHA256SUMS
         run: |
           cosign sign-blob --yes dist-bin/SHA256SUMS \
@@ -164,7 +164,7 @@ jobs:
           provenance: true # SLSA provenance attestation on the image
           sbom: true # SBOM attestation on the image
 
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign the image
         # -r signs the index AND each per-platform child manifest.
         run: cosign sign --yes -r "ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}"
@@ -190,6 +190,17 @@ jobs:
           VERSION: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # The tap carries one formula version: a backport (v1.6.x tagged
+          # after v1.7.x) must not downgrade it (#396).
+          rc=0
+          gh release list --limit 200 --json tagName -q '.[].tagName' \
+            | ./scripts/is-newest-release.sh "$VERSION" || rc=$?
+          if [ "$rc" -eq 1 ]; then
+            echo "Skipping the formula bump: ${VERSION} is not the newest release"
+            exit 0
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
           ver="${VERSION#v}"
           gh release download "$VERSION" -p SHA256SUMS -D /tmp
           sha() { awk -v f="dockercmd-$1" '$2==f {print $1}' /tmp/SHA256SUMS; }
