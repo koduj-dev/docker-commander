@@ -43,23 +43,42 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 		if !visible(h.ID) {
 			continue
 		}
-		row := map[string]any{
-			"id": h.ID, "name": h.Name, "kind": h.Kind, "address": h.Address,
-			"alertEmail": h.AlertEmail, "disabled": h.Disabled,
-			"reachable": true,
-		}
-		if hh, ok := health[h.ID]; ok {
-			row["reachable"] = hh.Reachable
-			if !hh.Reachable {
-				// Only the fact + since-time are surfaced; the raw ping error can
-				// carry internal network/auth detail, so it stays server-side
-				// (it's already in the monitor's logs).
-				row["unreachableSince"] = hh.Since.Format(time.RFC3339)
-			}
-		}
-		out = append(out, row)
+		hh, probed := health[h.ID]
+		out = append(out, hostView(h, hh, probed))
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// hostView is the safe view of a host for the host list: never TLS key material.
+func hostView(h store.Host, hh monitor.HostHealth, probed bool) map[string]any {
+	addr := h.Address
+	if h.Kind != "ssh" {
+		// A legacy tcp/local address may carry a user and password, and
+		// non-admin readers see this list. (An ssh address's user@ is just
+		// the login name, not a secret.)
+		addr = store.RedactAddress(addr)
+	}
+	row := map[string]any{
+		"id": h.ID, "name": h.Name, "kind": h.Kind, "address": addr,
+		"alertEmail": h.AlertEmail, "disabled": h.Disabled,
+		"reachable": true,
+	}
+	if h.Quarantine != "" {
+		// Why nothing connects to this host, so a client can say what to do
+		// about it instead of showing a host that silently never works. (The
+		// Hosts page doesn't render it yet.)
+		row["quarantine"] = h.Quarantine
+	}
+	if probed {
+		row["reachable"] = hh.Reachable
+		if !hh.Reachable {
+			// Only the fact + since-time are surfaced; the raw ping error can
+			// carry internal network/auth detail, so it stays server-side
+			// (it's already in the monitor's logs).
+			row["unreachableSince"] = hh.Since.Format(time.RFC3339)
+		}
+	}
+	return row
 }
 
 func (s *Server) handleListContainers(w http.ResponseWriter, r *http.Request) {

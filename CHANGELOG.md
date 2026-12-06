@@ -24,7 +24,26 @@ All notable changes to Docker Commander are documented here. The format follows
   extra local host with a `unix://` or `tcp://` address from an older database
   is converted at startup into a TCP host with that address, so it keeps
   reaching the same daemon; one with any other address, or a `tcp://` one
-  while Docker TLS settings are in the environment, is converted and disabled.
+  while Docker TLS settings are in the environment, is converted and
+  quarantined: Docker Commander makes no connection to it and the monitor
+  doesn't watch it until an admin edits its connection settings so they fix
+  the reason (a dialable address, or TLS of its own) or deletes it. A TCP
+  host's address and TLS settings can now be changed in place through the API,
+  admin only and audited. A recovery bundle keeps the quarantine. With Docker
+  TLS settings in the environment, every extra local host that isn't a unix
+  socket is quarantined, whatever its address looks like. A converted host is
+  only made live when its address passes the same check as a new host, so one
+  with a user and password in it is quarantined rather than kept with them.
+  `PATCH /api/hosts/{id}` answers with `lifted` and the remaining `quarantine`,
+  and the MCP `list_hosts` tool leaves stored credentials out of addresses. Adding or editing a
+  TCP host now checks its settings: the address must be `unix:///path` or
+  `tcp://host:port` (a path after the port is fine) with a lowercase scheme and
+  no user, password, query or fragment, so `http(s)://` addresses and `tcp://`
+  without a port, which were accepted before, are refused; certificates must
+  parse, a client certificate needs its key, and a unix socket takes no TLS.
+  The host list (API and MCP), the logs and the audit log no longer show a
+  user and password, query or fragment stored in an older host address (a
+  query or fragment is shown as `?…`).
   Maintenance windows that cover the local host are listed in the log for
   review, and an address stored on the local host itself is reported by the
   diagnostics. Disabling or deleting the local host, which every user shares,
@@ -33,14 +52,15 @@ All notable changes to Docker Commander are documented here. The format follows
   every open live connection (logs and stats, container shells, events, image
   pulls and pushes) now check that the session is still valid, so signing out,
   revoking a session, changing the password or the session expiring applies
-  there too (GHSA-vxg7-3xw7-pw53).
+  there too, also while the database is slow to answer (GHSA-vxg7-3xw7-pw53).
 - **Browsing a volume never creates it.** The file browser refuses a volume that
   doesn't exist (GHSA-7jmp-rrpg-9372).
 - **Host scope of combined roles.** A user holding a writable role on some hosts
   and a read-only role on others could change things on the read-only hosts too.
   Writes now need a writable grant on the host they target, and a role's
-  sections and hosts are saved together. The project, alert and audit lists and
-  container metrics history follow their own section's host scope,
+  sections and hosts are saved and read together. The project, alert and audit
+  lists and container metrics history (in the UI and over MCP) follow their own
+  section's host scope,
   and records that apply to every host (alert rules, log parsing rules, project
   templates, service blocks, compose fragments, registries, adding a host) need
   write on every host (GHSA-q958-wv77-w8v9, GHSA-8p2j-cx9q-w3xj).
@@ -128,7 +148,9 @@ All notable changes to Docker Commander are documented here. The format follows
   host trusted with **Trust this host** worked for the dashboard, but project
   deploys, builds and scans failed with *Host key verification failed*, because
   the `docker` CLI checked only `~/.ssh/known_hosts`. They now verify against
-  the trusted key, like the rest of the app (#397).
+  the trusted key, like the rest of the app, and settings in the SSH client
+  configuration can't accept another key or reuse an unverified connection
+  (#397).
 - **A backport release no longer replaces the newest version in APT and
   Homebrew.** The APT publish used whatever release was marked latest instead of
   the tag that triggered it, and the Homebrew formula was rewritten for every

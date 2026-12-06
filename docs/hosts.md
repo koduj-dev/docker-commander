@@ -35,23 +35,93 @@ don't: this is exactly what an attack looks like.
 **disable** it. The monitor stops trying to reach it, so there are no retries,
 errors or unreachable alerts. Click it again when the server is back.
 
-**After an upgrade a host turned into a TCP host, or was disabled.** Older
+**After an upgrade a host turned into a TCP host, or was quarantined.** Older
 versions let a second *local* host be added with its own address — typically a
 rootless Docker or Podman socket. A local host now always uses the default
 socket, so at startup Docker Commander converts every such extra local host into
 the host it really was:
 
-- an address `unix:///path/to.sock` or `tcp://host:port` → a **TCP** host with
-  the same address, which reaches the same daemon as before;
-- any other address (for example `ssh://…`) → a TCP host that is **disabled**:
-  delete it and add the daemon again with the right type;
-- a `tcp://` address while `DOCKER_TLS_VERIFY` or `DOCKER_CERT_PATH` is set for
-  Docker Commander → a TCP host that is **disabled**. The old local host took
-  its TLS certificates from those variables; a TCP host uses only the
+- an address `unix:///path/to.sock` or `tcp://host:port` (in any letter case,
+  optionally with a path after the port) → a **TCP** host with the same
+  address, scheme in lowercase, which reaches the same daemon as before;
+- any other address → a TCP host that is **quarantined**: edit its address, or
+  delete it and add the daemon again with the right type. That includes
+  `ssh://…`, malformed sockets such as `unix:/x.sock`, and an address with a
+  user, password, query or fragment (`tcp://user:pass@host:2376`): a
+  converted host never keeps credentials in a live address, so enter the
+  address again without them;
+- while `DOCKER_TLS_VERIFY` or `DOCKER_CERT_PATH` is set for Docker Commander,
+  **every** extra local host that isn't a `unix://` socket, whatever its
+  address looks like → a TCP host that is **quarantined**. The old local host
+  took its TLS certificates from those variables; a TCP host uses only the
   certificates stored with it, so converted as is it would connect without TLS.
-  Delete it and add it again with its CA, certificate and key.
+  Edit its connection settings to add its CA, certificate and key (and fix its
+  address if needed), or delete it. A `unix://` socket is converted to a plain
+  socket host even then: TLS over a local socket is not supported, and nothing
+  crosses the network.
 
-Each conversion is written to the log (`hosts: host N (…) was a local host…`).
+A quarantined host is also disabled, but quarantine goes further: Docker
+Commander makes **no connection to it at all**, for the dashboard, deploys or
+anything else, and every attempt fails with the reason. The monitor does not
+watch it either. Enabling it, or changing its alert email, does not lift the
+quarantine. Editing its connection settings does, once they fix what it was
+quarantined for: `PATCH /api/hosts/{id}` with `address`, `tlsCa`, `tlsCert`
+and/or `tlsKey` (fields left out keep their value). The response carries
+`lifted` (whether this edit lifted the quarantine) and `quarantine` (the reason
+still in force, empty when none), so an edit that didn't lift it is visible.
+
+- Quarantined for an address that can't be dialled: a new
+  `unix:///path/to.sock` or `tcp://host:port` address lifts it. Adding
+  certificates alone does not.
+- Quarantined because its TLS came from the environment: only settings that
+  make it connect with TLS lift it, that is a CA and/or a client certificate
+  (with its key), or an address that is a local `unix://` socket (nothing
+  crosses the network). Saving the same address again, or clearing the CA,
+  leaves it connecting in plain HTTP, so it stays quarantined.
+
+The settings are checked as a whole after the edit. A host stored with half a
+TLS pair (a certificate without its key, or the reverse) can only be edited
+together with a fix for the pair, and certificates that don't parse are
+refused rather than saved.
+
+Importing a recovery bundle restores hosts, quarantine included, as they were
+exported and does not check their connection settings again (as in 1.7.4; the
+import is admin only).
+
+The host keeps its id, so its projects stay attached. Deleting it works too.
+The host list in the API carries the reason as `quarantine`. The Hosts page
+doesn't show the quarantine or offer this edit yet; for now it's done through
+the API.
+
+Editing a host's connection settings is possible for TCP hosts only (an SSH
+host's trusted key belongs to its address) and is **admin only**: the host keeps
+its id, so its projects and every user's deploys follow the new address. The
+same rules apply when adding a TCP host:
+
+- the address is `unix:///path/to.sock` or `tcp://host:port`, optionally with a
+  path after the port (`tcp://host:2375/prefix`, used as the API base path).
+  The scheme must be lowercase. A user, password, query or fragment is refused,
+  and so are `http://` / `https://` addresses and a `tcp://` address without a
+  port, which older versions accepted;
+- the CA must be PEM certificates, and a client certificate comes with its key
+  (both or neither) as a matching PEM pair;
+- a `unix://` socket takes no TLS settings.
+
+The audit log records the old and new address (shown as in the host list, see
+below), which TLS fields changed (never their values) and whether a quarantine
+was lifted (`host.connection`).
+
+Each conversion is written to the log (`hosts: host N (…) was a local host…`),
+with the old address shown as in the host list.
+
+**How an address is shown.** An address stored by an older version may carry a
+user and password, or a token in its query or fragment. Wherever Docker
+Commander shows a TCP host's address — the host list in the API and the MCP
+`list_hosts` tool, the startup log and the audit log — it leaves the user and
+password out and replaces everything from the first `?` or `#` with `?…`, so
+`tcp://user:pass@host:2376?token=abc` is shown as `tcp://host:2376?…`. An
+address with an `@` that can't be placed is shown as `<redacted>`. An SSH
+host's address is shown as is (its user is the login name).
 A converted host is no longer the shared local host, so users whose role is
 limited to certain hosts need it added to their role to keep seeing it.
 
@@ -248,7 +318,11 @@ run the `docker compose` / `docker` CLI, which connects with the system `ssh`
 client; when a key is trusted here, Docker Commander hands that client a
 private `known_hosts` holding only that key, so a key trusted in the UI works
 without editing `~/.ssh/known_hosts`, and a stale entry there doesn't get in
-the way. Without a trusted key, the system `ssh` and `~/.ssh/known_hosts`
+the way. The trusted key is then the only thing that counts: settings in
+`~/.ssh/config` or `/etc/ssh/ssh_config` that would accept a key some other way
+(`VerifyHostKeyDNS`, `KnownHostsCommand`) or reuse an already open connection
+(`ControlMaster`/`ControlPath`) are switched off for these connections. Other
+settings, such as the user, identity file or `ProxyJump`, still apply. Without a trusted key, the system `ssh` and `~/.ssh/known_hosts`
 decide. On Windows the CLI always uses `known_hosts`.
 
 Remote alerting and metrics work without extra setup: the engine watches every

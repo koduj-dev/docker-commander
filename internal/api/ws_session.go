@@ -15,6 +15,11 @@ import (
 // still live. A var so tests can shorten it.
 var wsSessionRecheck = 30 * time.Second
 
+// wsSessionCheckTimeout bounds one session check. Without it a query stuck on
+// a busy database waited on the socket's own context, so the watchdog never
+// reached its next tick, error count or expiry check. A var for tests.
+var wsSessionCheckTimeout = 5 * time.Second
+
 // wsSessionMaxErrors is how many consecutive "the store couldn't answer" checks
 // an open socket rides out before it is closed anyway (fail closed, eventually).
 const wsSessionMaxErrors = 3
@@ -42,6 +47,22 @@ func (s *Server) acceptWS(w http.ResponseWriter, r *http.Request, opts *websocke
 		return nil, nil, nil, err
 	}
 	ctx, cancel := context.WithCancel(r.Context())
+	end := func(reason string) {
+		_ = conn.Close(websocket.StatusPolicyViolation, reason)
+		cancel()
+	}
+	// The token's own expiry ends the socket on a timer of its own, not only
+	// in the check loop below: a store call that ignores its deadline can hold
+	// the loop, but not this.
+	expiry := func() bool { return true }
+	if claims.ExpiresAt != nil {
+		t := time.AfterFunc(time.Until(claims.ExpiresAt.Time), func() { end("session ended") })
+		expiry = t.Stop
+	}
+	stop = func() {
+		expiry()
+		cancel()
+	}
 	go func() {
 		t := time.NewTicker(wsSessionRecheck)
 		defer t.Stop()
@@ -52,25 +73,26 @@ func (s *Server) acceptWS(w http.ResponseWriter, r *http.Request, opts *websocke
 				return
 			case <-t.C:
 			}
-			alive, err := s.mw.SessionState(ctx, claims)
+			checkCtx, checkDone := context.WithTimeout(ctx, wsSessionCheckTimeout)
+			alive, err := s.mw.SessionState(checkCtx, claims)
+			checkDone()
 			switch {
 			case err != nil && ctx.Err() == nil:
 				failures++
 				if failures < wsSessionMaxErrors {
 					continue
 				}
-				_ = conn.Close(websocket.StatusPolicyViolation, "session could not be verified")
+				end("session could not be verified")
 			case err != nil:
 				return // shutting down anyway
 			case alive:
 				failures = 0
 				continue
 			default:
-				_ = conn.Close(websocket.StatusPolicyViolation, "session ended")
+				end("session ended")
 			}
-			cancel()
 			return
 		}
 	}()
-	return conn, ctx, cancel, nil
+	return conn, ctx, stop, nil
 }

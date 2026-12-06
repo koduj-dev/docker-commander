@@ -258,7 +258,7 @@ over the REST API) decides *where* each tool may act.
 | `preview_deploy` | projects | R | What a deploy *would* change — also checks the project's own host |
 | `stats_overview` | dashboard | R | Host CPU/memory plus a per-container snapshot |
 | `system_info` | dashboard | R | Engine and host facts: versions, OS/kernel, drivers, counts |
-| `metrics_history` | dashboard | R | Historical CPU%/memory% for one container (authorized against the container's host) |
+| `metrics_history` | containers | R | Historical CPU%/memory% for one container (authorized against the container's host) |
 | `recent_events` | events | R | Recent Docker daemon events on a host |
 | `recent_audit` | audit | R | Recent audit entries, limited to the hosts the token and its owner may see — most tokens will not have this section |
 | `list_alerts` | alerts | R | Alert history, filtered by severity, kind, host, container, rule or text |
