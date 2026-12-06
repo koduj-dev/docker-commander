@@ -43,7 +43,8 @@ All notable changes to Docker Commander are documented here. The format follows
   a container's stats call failed or timed out (typically while it was pegged),
   its CPU and memory read as 0: a `>` incident announced "back to normal" and
   then fired again on the next poll, and a `<` rule fired outright. A missed
-  sample now counts as no reading. A log rule that was switched off and on
+  sample now counts as no reading, and a rule's duration counts only observed
+  readings: a gap restarts it, unless the incident is already open. A log rule that was switched off and on
   quickly could also end up with two followers and alert twice per match (#389).
 - **Extracting a `.zip` no longer buffers it in the server's heap.** The upload
   was read into the process memory (up to 512 MiB, about twice that at peak),

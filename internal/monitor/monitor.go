@@ -449,11 +449,23 @@ func (m *Monitor) evalResourceRules(ctx context.Context, snap map[string]Contain
 				continue
 			}
 			val, ok := cs.metric(cfg.Metric)
+			key := ruleKey(r.ID, cs.ID)
 			if !ok {
-				unmeasured[stateKey(cs.HostID, cs.ID, cfg.metricKey())] = true
+				ck := stateKey(cs.HostID, cs.ID, cfg.metricKey())
+				unmeasured[ck] = true
+				// The duration a rule asks for is of OBSERVED readings over the
+				// threshold. A poll without a reading breaks that run, so a new
+				// incident needs the full duration again — otherwise two good
+				// samples either side of a gap of failed ones would count the
+				// gap as "over" (#389). Not for an incident already open,
+				// though: restarting its clock would make the next good poll
+				// miss the dwell, lose the win and resolve it — the very flap
+				// this is meant to stop.
+				if _, open := prev[ck]; !open {
+					m.overSince.Delete(key)
+				}
 				continue
 			}
-			key := ruleKey(r.ID, cs.ID)
 			if !cfg.exceeds(val) {
 				m.overSince.Delete(key)
 				continue

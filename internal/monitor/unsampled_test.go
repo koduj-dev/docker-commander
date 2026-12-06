@@ -58,7 +58,9 @@ func TestUnsampledContainerDoesNotFireABelowRule(t *testing.T) {
 		t.Fatalf("an unsampled container fired a `<` rule: %+v", evs)
 	}
 	// And a measured 0 still does: the guard is about missing data, not zero.
+	// (The gap restarted the duration clock; age it again for the measured run.)
 	cs.Sampled = true
+	m.ready(id, cs.ID)
 	m.evalResourceRules(ctx, snapOf(cs), hostsOf(cs))
 	if evs := events(t, st, ctx); len(evs) != 1 {
 		t.Fatalf("a measured idle container should fire the `<` rule, got %d events", len(evs))
@@ -80,5 +82,25 @@ func TestStoppedFollowerDoesNotForgetItsReplacement(t *testing.T) {
 	m.forgetFollower("1:c1", replacement)
 	if _, ok := m.logCancels["1:c1"]; ok {
 		t.Error("a follower's own cleanup should remove its entry")
+	}
+}
+
+// #389: a rule's duration counts observed readings over the threshold. A poll
+// without a reading must restart the clock, so a gap of failed samples is not
+// silently counted as "over".
+func TestUnsampledPollRestartsTheDurationClock(t *testing.T) {
+	m, st, ctx := newAlertMonitor(t)
+	id := addRule(t, st, ctx, "Memory", "warning", 5, "mem", 0) // durationSec 30
+	cs := busyContainer()
+	m.ready(id, cs.ID) // over the threshold for an hour already
+
+	failed := cs
+	failed.Sampled, failed.MemPercent = false, 0
+	m.evalResourceRules(ctx, snapOf(failed), hostsOf(failed))
+
+	// One good reading after the gap: the 30 s have not been observed yet.
+	m.evalResourceRules(ctx, snapOf(cs), hostsOf(cs))
+	if evs := events(t, st, ctx); len(evs) != 0 {
+		t.Fatalf("fired on the first reading after a gap, counting the gap as over: %+v", evs)
 	}
 }
