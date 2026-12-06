@@ -290,11 +290,29 @@ var ErrArchiveTooManyEntries = errors.New("archive has too many entries")
 // exactly as archive/zip finds it (end record, zip64 record, base offset and
 // its fallback to 0) and the headers are counted. Anything the walk can't make
 // sense of is left for zip.NewReader to reject.
+//
+// zip.NewReader also preallocates the declared count when the file is big
+// enough to hold that many headers, so a declared count over the limit is
+// refused too, whatever the walk finds.
 func checkZipDirectory(r io.ReaderAt, size int64) error {
-	start, ok := zipDirectoryStart(r, size)
+	starts, records, ok := zipDirectoryStarts(r, size)
 	if !ok {
 		return nil
 	}
+	if records > MaxZipEntries {
+		return fmt.Errorf("%w: it declares %d entries, the limit is %d", ErrArchiveTooManyEntries, records, MaxZipEntries)
+	}
+	for _, start := range starts {
+		if err := walkZipDirectory(r, start, size); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// walkZipDirectory counts the directory headers from start the way
+// zip.NewReader reads them, stopping at the first one it would not accept.
+func walkZipDirectory(r io.ReaderAt, start, size int64) error {
 	br := bufio.NewReader(io.NewSectionReader(r, start, size-start))
 	var entries, walked uint64
 	var hdr [zipDirHeaderLen]byte
@@ -333,9 +351,11 @@ const (
 	zip64EndSig     = 0x06064b50
 )
 
-// zipDirectoryStart mirrors archive/zip's readDirectoryEnd (Go 1.27) and
-// returns where zip.NewReader starts reading directory headers.
-func zipDirectoryStart(r io.ReaderAt, size int64) (int64, bool) {
+// zipDirectoryStarts mirrors archive/zip's readDirectoryEnd (Go 1.27). It
+// returns where zip.NewReader may start reading directory headers — both
+// candidates when archive/zip would choose between them (see below) — and the
+// declared entry count.
+func zipDirectoryStarts(r io.ReaderAt, size int64) ([]int64, uint64, bool) {
 	var buf []byte
 	var endOff int64
 	found := false
@@ -345,7 +365,7 @@ func zipDirectoryStart(r io.ReaderAt, size int64) (int64, bool) {
 		}
 		buf = make([]byte, bLen)
 		if _, err := r.ReadAt(buf, size-bLen); err != nil && err != io.EOF {
-			return 0, false
+			return nil, 0, false
 		}
 		if p := zipFindEnd(buf); p >= 0 {
 			buf = buf[p:]
@@ -354,11 +374,11 @@ func zipDirectoryStart(r io.ReaderAt, size int64) (int64, bool) {
 			break
 		}
 		if i == 1 || bLen == size {
-			return 0, false
+			return nil, 0, false
 		}
 	}
 	if !found {
-		return 0, false
+		return nil, 0, false
 	}
 	records := uint64(binary.LittleEndian.Uint16(buf[10:]))
 	dirSize := uint64(binary.LittleEndian.Uint32(buf[12:]))
@@ -367,7 +387,7 @@ func zipDirectoryStart(r io.ReaderAt, size int64) (int64, bool) {
 		if loc := endOff - zip64LocLen; loc >= 0 {
 			lb := make([]byte, zip64LocLen)
 			if _, err := r.ReadAt(lb, loc); err != nil {
-				return 0, false
+				return nil, 0, false
 			}
 			if binary.LittleEndian.Uint32(lb) == zip64LocSig &&
 				binary.LittleEndian.Uint32(lb[4:]) == 0 &&
@@ -375,9 +395,10 @@ func zipDirectoryStart(r io.ReaderAt, size int64) (int64, bool) {
 				p := int64(binary.LittleEndian.Uint64(lb[8:]))
 				eb := make([]byte, zip64EndLen)
 				if _, err := r.ReadAt(eb, p); err != nil || binary.LittleEndian.Uint32(eb) != zip64EndSig {
-					return 0, false
+					return nil, 0, false
 				}
 				endOff = p
+				records = binary.LittleEndian.Uint64(eb[32:])
 				dirSize = binary.LittleEndian.Uint64(eb[40:])
 				dirOff = binary.LittleEndian.Uint64(eb[48:])
 			}
@@ -385,32 +406,21 @@ func zipDirectoryStart(r io.ReaderAt, size int64) (int64, bool) {
 	}
 	const maxInt64 = uint64(1<<63 - 1)
 	if dirSize > maxInt64 || dirOff > maxInt64 {
-		return 0, false
+		return nil, 0, false
 	}
 	base := endOff - int64(dirSize) - int64(dirOff)
 	if o := base + int64(dirOff); o < 0 || o >= size {
-		return 0, false
+		return nil, 0, false
 	}
-	// archive/zip's own fallback: a non-zero base offset is dropped when a
-	// valid header sits at the directory offset taken as absolute.
-	if base > 0 && zipHeaderAt(r, int64(dirOff), size) {
-		base = 0
+	starts := []int64{base + int64(dirOff)}
+	// archive/zip drops a non-zero base offset when its full header parser
+	// accepts a header at the directory offset taken as absolute. Predicting
+	// that parser exactly is fragile (zip64 extras, among others), so both
+	// starts are walked and either one over the limit refuses the archive.
+	if base > 0 && int64(dirOff) < size {
+		starts = append(starts, int64(dirOff))
 	}
-	return base + int64(dirOff), true
-}
-
-// zipHeaderAt reports whether a complete directory header starts at off,
-// as archive/zip's readDirectoryHeader would accept it.
-func zipHeaderAt(r io.ReaderAt, off, size int64) bool {
-	if off < 0 || off+zipDirHeaderLen > size {
-		return false
-	}
-	h := make([]byte, zipDirHeaderLen)
-	if _, err := r.ReadAt(h, off); err != nil || binary.LittleEndian.Uint32(h) != zipDirHeaderSig {
-		return false
-	}
-	rest := int64(binary.LittleEndian.Uint16(h[28:])) + int64(binary.LittleEndian.Uint16(h[30:])) + int64(binary.LittleEndian.Uint16(h[32:]))
-	return off+zipDirHeaderLen+rest <= size
+	return starts, records, true
 }
 
 // zipFindEnd is archive/zip's findSignatureInBlock.
