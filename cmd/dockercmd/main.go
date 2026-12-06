@@ -283,6 +283,14 @@ func runBackupAction(action, file string, wantPassphrase bool) error {
 				fmt.Printf("        %s\n", l)
 			}
 		}
+		if len(rep.ChangedFiles) > 0 {
+			fmt.Println("NOTE: these files changed while they were read (a running container writing")
+			fmt.Println("      to them?). Each is stored as it was when reading began, which may not")
+			fmt.Println("      be a consistent copy:")
+			for _, f := range rep.ChangedFiles {
+				fmt.Printf("        %s\n", f)
+			}
+		}
 		if passphrase == "" {
 			fmt.Println("WARNING: this archive is NOT encrypted and contains the encryption key alongside")
 			fmt.Println("         every stored secret (host TLS keys, SMTP and LDAP passwords, registry")
@@ -291,10 +299,15 @@ func runBackupAction(action, file string, wantPassphrase bool) error {
 		return nil
 	case "restore":
 		force := hasFlag("-force", "--force")
-		if err := backup.Restore(file, dataDir, passphrase, force); err != nil {
+		rep, err := backup.RestoreWithReport(file, dataDir, passphrase, force)
+		if err != nil {
 			return err
 		}
 		fmt.Printf("restored %s into %s\n", file, dataDir)
+		if rep.MovedAside != "" {
+			fmt.Printf("The replaced database and project folders were moved to %s.\n", rep.MovedAside)
+			fmt.Println("Delete that folder once the restored installation works.")
+		}
 		fmt.Println("Start the server to use it.")
 		return nil
 	}

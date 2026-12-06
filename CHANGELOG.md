@@ -8,6 +8,18 @@ All notable changes to Docker Commander are documented here. The format follows
 
 ### Fixed
 
+- **`--restore --force` really restores.** After a crash the old database's
+  `-wal` file stays in the data dir, and SQLite replayed it over the restored
+  database, which then silently opened with the old data. Restore now unpacks
+  into a staging folder, moves the old database, its `-wal`/`-shm` files and the
+  project folders into `pre-restore-<time>-…/` (nothing is deleted) and only
+  then puts the restored copy in place. Project folders are replaced instead of
+  merged, so no file of an old project ends up in a restored one, and a corrupt
+  archive leaves the installation untouched (#385).
+- **A backup of a running install no longer fails on a file that changes
+  size** while it is read (a log a container writes into its project folder).
+  Such files are stored as they were when reading began and listed at the end
+  of the backup (#395).
 - **APT publish no longer fails when context-commander releases at the same
   time.** Both projects publish into the shared `koduj-dev/apt` repository. When
   the other one pushed first, our push was refused and the new `.deb` packages

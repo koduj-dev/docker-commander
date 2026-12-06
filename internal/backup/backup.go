@@ -25,6 +25,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/koduj-dev/docker-commander/internal/passphrase"
 )
@@ -74,6 +75,13 @@ type Report struct {
 	// behind. Now they are skipped outright and named here, because a backup that
 	// quietly omits a directory is worse than one that refuses to.
 	SkippedLinks []string
+	// ChangedFiles are files that grew or shrank while they were being read —
+	// typically a log or data file a running container writes into its project
+	// folder. Each is stored as it was when the backup began reading it (a
+	// grown file cut at that size, a shrunk one padded with zero bytes), so the
+	// backup completes, and they are named here because that copy may not be
+	// consistent.
+	ChangedFiles []string
 }
 
 // Create writes a backup of dataDir to out. When passphrase is non-empty the
@@ -228,7 +236,11 @@ func addTree(tw *tar.Writer, dataRoot *os.Root, dataDir, prefix string, rep *Rep
 		if fi.Mode().IsRegular() {
 			rep.Bytes += fi.Size()
 		}
-		return addOne(tw, func() (io.ReadCloser, error) { return rt.Open(rel) }, name, fi)
+		changed, err := addOne(tw, func() (io.ReadCloser, error) { return rt.Open(rel) }, name, fi)
+		if changed {
+			rep.ChangedFiles = append(rep.ChangedFiles, name)
+		}
+		return err
 	})
 }
 
@@ -237,20 +249,43 @@ func addFile(tw *tar.Writer, path, name string) error {
 	if err != nil {
 		return err
 	}
-	return addOne(tw, func() (io.ReadCloser, error) { return os.Open(path) }, name, fi)
+	_, err = addOne(tw, func() (io.ReadCloser, error) { return os.Open(path) }, name, fi)
+	return err
 }
 
 // addOne writes one regular file or directory entry.
 // open reads the content of a regular file; fi is what the walk saw.
-func addOne(tw *tar.Writer, open func() (io.ReadCloser, error), name string, fi os.FileInfo) error {
+//
+// A tar entry's size is fixed in its header before the content is written, but
+// a file under projects/ can be a bind mount a running container keeps writing
+// to. Copying it "in full" then failed the whole backup — archive/tar refuses
+// more bytes than the header declared, and an entry left short breaks the next
+// header (#395). The header now takes the size of the opened file, exactly that
+// many bytes are written, and a file that changed meanwhile is reported via
+// changed instead of aborting the backup.
+func addOne(tw *tar.Writer, open func() (io.ReadCloser, error), name string, fi os.FileInfo) (changed bool, err error) {
 	if !fi.Mode().IsRegular() && !fi.IsDir() {
 		// Sockets, devices, fifos: nothing to restore. Symlinks are filtered out
 		// by the caller, which records them in the report.
-		return nil
+		return false, nil
+	}
+	var src io.ReadCloser
+	if fi.Mode().IsRegular() {
+		src, err = open()
+		if err != nil {
+			return false, err
+		}
+		defer src.Close()
+		// The size as of opening, not as of the walk: closer to what is read.
+		if st, ok := src.(interface{ Stat() (os.FileInfo, error) }); ok {
+			if now, serr := st.Stat(); serr == nil && now.Mode().IsRegular() {
+				fi = now
+			}
+		}
 	}
 	hdr, err := tar.FileInfoHeader(fi, "")
 	if err != nil {
-		return err
+		return false, err
 	}
 	hdr.Name = name
 	if fi.IsDir() && !strings.HasSuffix(hdr.Name, "/") {
@@ -260,51 +295,162 @@ func addOne(tw *tar.Writer, open func() (io.ReadCloser, error), name string, fi 
 	// server runs as.
 	hdr.Uid, hdr.Gid, hdr.Uname, hdr.Gname = 0, 0, "", ""
 	if err := tw.WriteHeader(hdr); err != nil {
-		return err
+		return false, err
 	}
-	if !fi.Mode().IsRegular() {
-		return nil
+	if src == nil {
+		return false, nil
 	}
-	src, err := open()
+	n, err := io.CopyN(tw, src, hdr.Size)
+	if errors.Is(err, io.EOF) {
+		// Shrunk while reading: pad so the archive stays well-formed.
+		if _, err := io.CopyN(tw, zeroReader{}, hdr.Size-n); err != nil {
+			return true, err
+		}
+		return true, nil
+	}
 	if err != nil {
-		return err
+		return false, err
 	}
-	defer src.Close()
-	_, err = io.Copy(tw, src)
-	return err
+	// Grown while reading: whatever is past the declared size is left out.
+	var probe [1]byte
+	if m, _ := src.Read(probe[:]); m > 0 {
+		return true, nil
+	}
+	return false, nil
+}
+
+// zeroReader yields zero bytes forever.
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
 }
 
 // Restore unpacks an archive into dataDir. It refuses to write over an existing
 // installation unless force is set, so a mistyped path can't destroy a running
 // instance. The server must not be running: the database is replaced wholesale.
 func Restore(archive, dataDir, pass string, force bool) error {
+	_, err := RestoreWithReport(archive, dataDir, pass, force)
+	return err
+}
+
+// RestoreReport says what a restore did with the installation it replaced.
+type RestoreReport struct {
+	// MovedAside is the folder the previous database, its -wal/-shm files and
+	// project folders were moved into, or "" when there was nothing to move.
+	MovedAside string
+}
+
+// sqliteSidecars are the files SQLite keeps next to the database. A leftover
+// -wal from a crashed server is replayed onto whatever database file it finds
+// on the next open, without checking that it belongs to it — so a restored
+// database next to an old -wal silently opens as the OLD data (#385).
+var sqliteSidecars = []string{"-wal", "-shm", "-journal"}
+
+// RestoreWithReport is Restore that also reports where the replaced
+// installation went.
+//
+// The archive is first unpacked into a staging folder inside dataDir. Only once
+// that succeeded is anything of the old installation touched: its database,
+// the database's -wal/-shm files and every top-level folder the archive brings
+// (projects/, project-templates/, project-revisions/) are moved into a
+// pre-restore-<time> folder, and the staged copies take their place. Nothing is
+// deleted, a corrupt archive leaves the installation as it was, and no file of
+// an old project can end up inside a restored one (the old folder is replaced,
+// not merged into).
+func RestoreWithReport(archive, dataDir, pass string, force bool) (*RestoreReport, error) {
 	f, err := os.Open(archive)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer f.Close()
 
 	encrypted, ferr := passphrase.ReadFlag(f, magic)
 	if ferr != nil {
-		return ErrNotABackup
+		return nil, ErrNotABackup
 	}
 	if encrypted && pass == "" {
-		return ErrPassphraseRequired
+		return nil, ErrPassphraseRequired
 	}
 
 	if err := checkTarget(dataDir, force); err != nil {
-		return err
+		return nil, err
 	}
 
 	var payload io.Reader = f
 	if encrypted {
 		plain, derr := passphrase.OpenFrom(f, magic, pass)
 		if derr != nil {
-			return derr
+			return nil, derr
 		}
 		payload = strings.NewReader(string(plain))
 	}
-	return extract(payload, dataDir)
+	staging, err := os.MkdirTemp(dataDir, ".restore-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(staging)
+	if err := extract(payload, staging); err != nil {
+		return nil, err
+	}
+	return swapIn(dataDir, staging)
+}
+
+// swapIn replaces the installation in dataDir with the one unpacked in staging.
+func swapIn(dataDir, staging string) (*RestoreReport, error) {
+	entries, err := os.ReadDir(staging)
+	if err != nil {
+		return nil, err
+	}
+	// What the old installation must give up: every top-level name the archive
+	// brings, plus the database's sidecars whenever the archive brings a
+	// database.
+	var old []string
+	for _, e := range entries {
+		old = append(old, e.Name())
+		if e.Name() == dbFileName {
+			for _, suf := range sqliteSidecars {
+				old = append(old, dbFileName+suf)
+			}
+		}
+	}
+	rep := &RestoreReport{}
+	var moved []string
+	rollback := func() {
+		for i := len(moved) - 1; i >= 0; i-- {
+			_ = os.Rename(filepath.Join(rep.MovedAside, moved[i]), filepath.Join(dataDir, moved[i]))
+		}
+		_ = os.Remove(rep.MovedAside)
+	}
+	for _, name := range old {
+		if _, err := os.Lstat(filepath.Join(dataDir, name)); errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			rollback()
+			return nil, err
+		}
+		if rep.MovedAside == "" {
+			aside, err := os.MkdirTemp(dataDir, "pre-restore-"+time.Now().UTC().Format("20060102-150405")+"-")
+			if err != nil {
+				return nil, fmt.Errorf("backup: cannot create a folder for the replaced installation: %w", err)
+			}
+			rep.MovedAside = aside
+		}
+		// Rename moves a symlink itself, never what it points at, and fails on a
+		// mount point — in both cases the old data stays where it is.
+		if err := os.Rename(filepath.Join(dataDir, name), filepath.Join(rep.MovedAside, name)); err != nil {
+			rollback()
+			return nil, fmt.Errorf("backup: cannot move the existing %s aside (is it a mount point?) — move it away yourself or restore into an empty data dir: %w", name, err)
+		}
+		moved = append(moved, name)
+	}
+	for _, e := range entries {
+		if err := os.Rename(filepath.Join(staging, e.Name()), filepath.Join(dataDir, e.Name())); err != nil {
+			return rep, fmt.Errorf("backup: restoring %s: %w (the previous installation is in %s)", e.Name(), err, rep.MovedAside)
+		}
+	}
+	return rep, nil
 }
 
 // checkTarget refuses to clobber an existing installation without --force.

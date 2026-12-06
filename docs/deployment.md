@@ -631,6 +631,10 @@ it.
 The backup is taken through a live database connection (`VACUUM INTO`), so it is
 **safe while the server runs**. Copying the `.db` file yourself is not: the
 database runs in WAL mode and committed data can still sit in the `-wal` file.
+Project folders are read as they are: a file a running container writes into
+(a log in a bind mount, say) is stored as it was when the backup began reading
+it, and the backup lists such files at the end, since that copy may not be
+consistent. Stop those containers first if their data matters.
 
 > **A backup is equivalent to every secret you have stored.** The encryption key
 > travels inside the database, so the archive effectively holds the plaintext of
@@ -650,11 +654,24 @@ systemctl start dockercmd
 
 Nothing enforces the stop: restoring under a live process leaves it holding a
 database that no longer exists. Without `--force`, restore won't overwrite an
-existing installation, so a mistyped path can't destroy one. Archive entries are
-jailed to the data dir, and a **symlink** entry is refused outright. A restore
-also won't write through a symlink that is already in the data dir and points
-out of it. With `projects/` linked to another disk, restore into a fresh data
-dir and move the folders over afterwards.
+existing installation, so a mistyped path can't destroy one.
+
+The archive is unpacked into a staging folder first; a corrupt or rejected
+archive leaves the installation as it was. Only then is the old installation
+**moved aside, not deleted**: its database, the database's `-wal`/`-shm` files
+and every folder the archive brings (`projects/`, `project-templates/`,
+`project-revisions/`) go into `pre-restore-<time>-…/` in the data dir, and the
+restore names that folder. Delete it once the restored installation works. The
+leftover `-wal` of a crashed server matters here: SQLite would otherwise replay
+it over the restored database and silently open the old data. Project folders
+are replaced, not merged, so no file of an old project lands in a restored one.
+
+Archive entries are jailed to the data dir, and a **symlink** entry is refused
+outright. Nothing is written through a symlink already in the data dir: a
+`projects/` linked to another disk is moved aside as the link itself, its
+target untouched. A folder that can't be moved (a mount point, say) stops the
+restore with everything put back; move it away yourself or restore into an
+empty data dir.
 
 **Symbolic links are not backed up, and the backup says so.** If something in the
 data dir is a link (`projects/` on a bigger disk, say), neither the link nor what

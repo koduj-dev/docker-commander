@@ -636,11 +636,17 @@ func TestPentestRestoreDoesNotFollowExistingSymlinkOut(t *testing.T) {
 		{name: "projects/link/pwn", content: "PWNED"},
 	})
 
-	if err := Restore(archive, dataDir, "", true); err == nil {
-		t.Error("SECURITY: restore through an existing escaping symlink succeeded")
-	}
+	// Restore unpacks into a fresh staging folder and moves the old projects/
+	// aside instead of writing into it, so the link is never written through.
+	// Whether the restore then succeeds does not matter; what lands where does.
+	rep, _ := RestoreWithReport(archive, dataDir, "", true)
 	if _, err := os.Stat(filepath.Join(victimDir, "pwn")); err == nil {
 		t.Fatal("SECURITY: restore wrote outside the data dir through an existing symlink")
+	}
+	if rep != nil && rep.MovedAside != "" {
+		if fi, err := os.Lstat(filepath.Join(rep.MovedAside, "projects", "link")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("the old link should be kept aside untouched: %v", err)
+		}
 	}
 }
 
