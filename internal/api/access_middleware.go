@@ -309,6 +309,14 @@ func (s *Server) permissions(next http.Handler) http.Handler {
 			writeErr(w, http.StatusForbidden, err.Error())
 			return
 		}
+		// A write to a record that names no host changes something every host
+		// uses, so passing the check above via host 0 is not enough.
+		if instanceWideWrite(r) {
+			if err := s.writesOnEveryHost(r.Context(), u, section); err != nil {
+				writeErr(w, http.StatusForbidden, err.Error())
+				return
+			}
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -512,13 +520,57 @@ func (s *Server) requireWriteOnEveryHost(r *http.Request, section string) error 
 	if err != nil {
 		return errors.New("unauthorized")
 	}
+	return s.writesOnEveryHost(r.Context(), u, section)
+}
+
+// writesOnEveryHost is requireWriteOnEveryHost for an already-loaded user.
+func (s *Server) writesOnEveryHost(ctx context.Context, u *store.User, section string) error {
 	if u.IsAdmin() {
 		return nil
 	}
-	if _, all, err := s.store.SectionHosts(r.Context(), u, section, true); err != nil || !all {
+	if _, all, err := s.store.SectionHosts(ctx, u, section, true); err != nil || !all {
 		return errors.New("this change applies to every host, so it needs write access to the \"" + section + "\" section on every host")
 	}
 	return nil
+}
+
+// instanceWideWrite reports whether r writes a record that carries no host and
+// therefore affects every host. Such writes need the section's write reach on
+// every host (writesOnEveryHost); a host-scoped writer could otherwise alter
+// what production uses from a grant limited to staging:
+//
+//   - parse-rules (logs): log parsing and level detection on every host;
+//   - project-templates, service-blocks, compose-fragments (projects): what
+//     every deployer builds projects from;
+//   - registries: credentials used for pulls and pushes on every host;
+//   - alert-rules: rules are evaluated on every host (also gated in the
+//     handlers, which tests call directly);
+//   - POST /hosts: adding a host to the instance.
+//
+// Not included, deliberately: records that name their host (projects, hosts/{id},
+// maintenance windows, alerts) are checked against that host; webhooks are
+// admin-only writes; POST /project-templates/preview renders without storing,
+// and POST /registries/{id}/test only tries a login.
+func instanceWideWrite(r *http.Request) bool {
+	if !isWriteRequest(r) {
+		return false
+	}
+	p := strings.TrimPrefix(r.URL.Path, "/api/")
+	seg, rest := p, ""
+	if i := strings.IndexByte(p, '/'); i >= 0 {
+		seg, rest = p[:i], p[i+1:]
+	}
+	switch seg {
+	case "parse-rules", "service-blocks", "compose-fragments", "alert-rules":
+		return true
+	case "project-templates":
+		return rest != "preview"
+	case "registries":
+		return !strings.HasSuffix(rest, "/test")
+	case "hosts":
+		return rest == ""
+	}
+	return false
 }
 
 // callerMaySeeSectionHost reports whether the caller may read section on hostID.

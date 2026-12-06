@@ -13,8 +13,9 @@ All notable changes to Docker Commander are documented here. The format follows
   Writes now need a writable grant on the host they target, and a role's
   sections and hosts are saved together. The project, alert and audit lists and
   container metrics history follow their own section's host scope,
-  and alert rules, which apply to every host, need alerts write on every host
-  (GHSA-q958-wv77-w8v9, GHSA-8p2j-cx9q-w3xj).
+  and records that apply to every host (alert rules, log parsing rules, project
+  templates, service blocks, compose fragments, registries, adding a host) need
+  write on every host (GHSA-q958-wv77-w8v9, GHSA-8p2j-cx9q-w3xj).
 
 ### Fixed
 

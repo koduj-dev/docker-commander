@@ -128,10 +128,22 @@ in another section, such as containers on every host, doesn't widen them. The
 host list (and the host switcher) is the exception: it shows every host you can
 work with in any section.
 
-**Changes that apply to every host need write on every host.** An alert rule
-names no host and runs on all of them, so creating, editing, switching off,
-deleting or importing rules needs *alerts* write without a host limit. The same
-goes for a maintenance window that covers every host.
+**Changes that apply to every host need write on every host.** Some records
+name no host, so changing one changes what every host uses. Writing them needs
+the section's write access without a host limit:
+
+- **alert rules** (*alerts*): a rule runs on every host;
+- **log parsing rules** (*logs*): parsing and level detection everywhere;
+- **project templates, service blocks and compose fragments** (*projects*):
+  what every deployer builds projects from;
+- **registries** (*registries*): their credentials are used for pulls and pushes
+  on every host;
+- **adding a host** (*hosts*);
+- a **maintenance window** that covers every host (*alerts*).
+
+Previewing a template and testing a registry login change nothing and stay
+available within a host limit. The built-in *Operator* role has no host limit,
+so it is not affected.
 
 ## Roles from LDAP groups
 
