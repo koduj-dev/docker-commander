@@ -58,3 +58,48 @@ func TestPentestLocalRowAddressIsIgnored(t *testing.T) {
 		t.Fatalf("SECURITY: a local row's address steered the client to %s", c.DaemonHost())
 	}
 }
+
+// PENTEST (Codex review 2026-12-06 #3): a converted local row that relied on
+// TLS from the environment is quarantined, because as a tcp host its stored
+// settings would dial the daemon in plain HTTP. Disabled alone only stopped the
+// monitor; every direct operation still built a client for it. No client, no
+// compose environment and no SSH dial may be made for a quarantined host.
+func TestPentestQuarantinedHostIsNeverDialled(t *testing.T) {
+	m, id := managerFixture(t, "tcp://10.255.255.1:2376")
+	if err := m.store.QuarantineHost(t.Context(), id, "needs its TLS certificates"); err != nil {
+		t.Fatal(err)
+	}
+	built := 0
+	m.newClient = func(h *store.Host) (*client.Client, io.Closer, error) {
+		built++
+		return buildClient(h)
+	}
+	if _, err := m.Client(t.Context(), id); !errors.Is(err, ErrHostQuarantined) {
+		t.Errorf("Client on a quarantined host: err = %v, want ErrHostQuarantined", err)
+	}
+	if built != 0 {
+		t.Fatalf("SECURITY: a client was built for a quarantined host (%d times)", built)
+	}
+
+	h, err := m.store.HostByID(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env, cleanup, err := ComposeHostEnv(h); !errors.Is(err, ErrHostQuarantined) {
+		cleanup()
+		t.Errorf("SECURITY: ComposeHostEnv on a quarantined host = %v, %v; want ErrHostQuarantined", env, err)
+	}
+	if _, err := m.sshClientFor(id, h); !errors.Is(err, ErrHostQuarantined) {
+		t.Errorf("sshClientFor on a quarantined host: err = %v, want ErrHostQuarantined", err)
+	}
+
+	// Disabled without a quarantine keeps its narrower meaning: the host is
+	// still reachable for direct operations.
+	m2, id2 := managerFixture(t, "tcp://10.255.255.2:2375")
+	if err := m2.store.SetHostDisabled(t.Context(), id2, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m2.Client(t.Context(), id2); err != nil {
+		t.Errorf("an ordinary disabled host must still get a client: %v", err)
+	}
+}

@@ -27,13 +27,17 @@ type Host struct {
 	HostKey    string // pinned SSH host public key (authorized_keys line); ssh hosts only
 	AlertEmail string // per-host alert recipient override (falls back to global SMTP To)
 	Disabled   bool   // when true the monitor ignores this host (no events/stats)
+	// Quarantine, when set, says why the host must not be dialled at all; see
+	// MigrateStrayLocalHosts. Unlike Disabled it blocks every connection, and
+	// enabling the host does not clear it: delete it and add it again.
+	Quarantine string
 	CreatedAt  time.Time
 }
 
 // ListHosts returns all configured hosts ordered by name.
 func (s *Store) ListHosts(ctx context.Context) ([]Host, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, kind, address, tls_ca, tls_cert, tls_key, host_key, alert_email, disabled, created_at
+		SELECT id, name, kind, address, tls_ca, tls_cert, tls_key, host_key, alert_email, disabled, quarantine, created_at
 		FROM hosts ORDER BY name`)
 	if err != nil {
 		return nil, err
@@ -45,7 +49,7 @@ func (s *Store) ListHosts(ctx context.Context) ([]Host, error) {
 		var h Host
 		var created string
 		var disabled int
-		if err := rows.Scan(&h.ID, &h.Name, &h.Kind, &h.Address, &h.TLSCA, &h.TLSCert, &h.TLSKey, &h.HostKey, &h.AlertEmail, &disabled, &created); err != nil {
+		if err := rows.Scan(&h.ID, &h.Name, &h.Kind, &h.Address, &h.TLSCA, &h.TLSCert, &h.TLSKey, &h.HostKey, &h.AlertEmail, &disabled, &h.Quarantine, &created); err != nil {
 			return nil, err
 		}
 		h.Disabled = disabled != 0
@@ -62,9 +66,9 @@ func (s *Store) HostByID(ctx context.Context, id int64) (*Host, error) {
 	var created string
 	var disabled int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, name, kind, address, tls_ca, tls_cert, tls_key, host_key, alert_email, disabled, created_at
+		SELECT id, name, kind, address, tls_ca, tls_cert, tls_key, host_key, alert_email, disabled, quarantine, created_at
 		FROM hosts WHERE id = ?`, id).
-		Scan(&h.ID, &h.Name, &h.Kind, &h.Address, &h.TLSCA, &h.TLSCert, &h.TLSKey, &h.HostKey, &h.AlertEmail, &disabled, &created)
+		Scan(&h.ID, &h.Name, &h.Kind, &h.Address, &h.TLSCA, &h.TLSCert, &h.TLSKey, &h.HostKey, &h.AlertEmail, &disabled, &h.Quarantine, &created)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -186,6 +190,16 @@ func (s *Store) SetHostDisabled(ctx context.Context, id int64, disabled bool) er
 	return err
 }
 
+// QuarantineHost blocks every connection to a host (see Host.Quarantine) with
+// the given reason. Only deleting the host lifts it.
+func (s *Store) QuarantineHost(ctx context.Context, id int64, reason string) error {
+	if reason == "" {
+		return errors.New("a quarantine needs a reason")
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE hosts SET quarantine = ? WHERE id = ?`, reason, id)
+	return err
+}
+
 // DeleteHost removes a host by ID.
 func (s *Store) DeleteHost(ctx context.Context, id int64) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM hosts WHERE id = ?`, id)
@@ -213,6 +227,12 @@ func (s *Store) EnsureLocalHost(ctx context.Context) error {
 	return err
 }
 
+// Quarantine reasons set by MigrateStrayLocalHosts.
+const (
+	quarantineNoTLS      = "converted from a local host that used the TLS settings in the environment; delete it and add it again with its CA, certificate and key"
+	quarantineBadAddress = "converted from a local host whose address is not a unix:// or tcp:// URL; delete it and add the daemon again"
+)
+
 // MigrateStrayLocalHosts converts the extra `kind = 'local'` rows an older
 // database may hold — any local row other than host 0 (the lowest id) that
 // carries an address — into ordinary remote hosts. CreateHost used to accept
@@ -225,14 +245,16 @@ func (s *Store) EnsureLocalHost(ctx context.Context) error {
 //     the daemon it always reached, now as a remote host with its own scope
 //     (it no longer counts as the shared local host every user can see);
 //   - any other address cannot be dialled as a tcp host, so the row becomes
-//     kind 'tcp' AND disabled, shown as disabled on the Hosts page until an
-//     admin re-adds it correctly;
+//     kind 'tcp', disabled AND quarantined (Host.Quarantine): no connection
+//     to it is made at all until an admin deletes it and adds it again;
 //   - envTLS says the process environment carries Docker TLS settings
 //     (DOCKER_TLS_VERIFY / DOCKER_CERT_PATH). A local row's client took its TLS
 //     from there, while a tcp host's TLS comes only from its stored PEMs, so a
 //     tcp:// row converted as is would dial the daemon in plain HTTP. It is
-//     disabled instead, for an admin to re-add with its certificates (key files
-//     are not copied into the database behind their back).
+//     disabled and quarantined instead, for an admin to re-add with its
+//     certificates (key files are not copied into the database behind their
+//     back). Disabled alone would not do: it only stops the monitor, and
+//     enabling the host again would dial it in plain HTTP.
 //
 // Maintenance windows aimed at a stray local row were stored with host 0 (every
 // local row normalised to it), so they keep covering the real local daemon and
@@ -279,10 +301,10 @@ func (s *Store) MigrateStrayLocalHosts(ctx context.Context, envTLS bool) ([]stri
 	var out []string
 	for _, h := range found {
 		if envTLS && strings.HasPrefix(h.addr, "tcp://") && dialableDockerAddress(h.addr) {
-			if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp', disabled = 1 WHERE id = ?`, h.id); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp', disabled = 1, quarantine = ? WHERE id = ?`, quarantineNoTLS, h.id); err != nil {
 				return nil, err
 			}
-			out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q, reached with the TLS settings in DOCKER_TLS_VERIFY/DOCKER_CERT_PATH; converted to a tcp host and DISABLED so it is not dialled without TLS — delete it and add it again with its CA, certificate and key", h.id, h.name, h.addr))
+			out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q, reached with the TLS settings in DOCKER_TLS_VERIFY/DOCKER_CERT_PATH; converted to a tcp host and QUARANTINED so it is never dialled without TLS — delete it and add it again with its CA, certificate and key", h.id, h.name, h.addr))
 			continue
 		}
 		if dialableDockerAddress(h.addr) {
@@ -292,10 +314,10 @@ func (s *Store) MigrateStrayLocalHosts(ctx context.Context, envTLS bool) ([]stri
 			out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q; converted to a tcp host with that address", h.id, h.name, h.addr))
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp', disabled = 1 WHERE id = ?`, h.id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp', disabled = 1, quarantine = ? WHERE id = ?`, quarantineBadAddress, h.id); err != nil {
 			return nil, err
 		}
-		out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q, which is not a unix:// or tcp:// URL; converted to a tcp host and DISABLED — delete it and add the daemon again", h.id, h.name, h.addr))
+		out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q, which is not a unix:// or tcp:// URL; converted to a tcp host and QUARANTINED — delete it and add the daemon again", h.id, h.name, h.addr))
 	}
 	if len(found) > 0 {
 		windows, err := maintenanceWindowsOnHost0(ctx, tx)

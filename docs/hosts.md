@@ -35,7 +35,7 @@ don't: this is exactly what an attack looks like.
 **disable** it. The monitor stops trying to reach it, so there are no retries,
 errors or unreachable alerts. Click it again when the server is back.
 
-**After an upgrade a host turned into a TCP host, or was disabled.** Older
+**After an upgrade a host turned into a TCP host, or was quarantined.** Older
 versions let a second *local* host be added with its own address — typically a
 rootless Docker or Podman socket. A local host now always uses the default
 socket, so at startup Docker Commander converts every such extra local host into
@@ -43,13 +43,19 @@ the host it really was:
 
 - an address `unix:///path/to.sock` or `tcp://host:port` → a **TCP** host with
   the same address, which reaches the same daemon as before;
-- any other address (for example `ssh://…`) → a TCP host that is **disabled**:
-  delete it and add the daemon again with the right type;
+- any other address (for example `ssh://…`) → a TCP host that is
+  **quarantined**: delete it and add the daemon again with the right type;
 - a `tcp://` address while `DOCKER_TLS_VERIFY` or `DOCKER_CERT_PATH` is set for
-  Docker Commander → a TCP host that is **disabled**. The old local host took
+  Docker Commander → a TCP host that is **quarantined**. The old local host took
   its TLS certificates from those variables; a TCP host uses only the
   certificates stored with it, so converted as is it would connect without TLS.
   Delete it and add it again with its CA, certificate and key.
+
+A quarantined host is also disabled, but quarantine goes further: Docker
+Commander makes **no connection to it at all**, for the dashboard, deploys or
+anything else, and every attempt fails with the reason. Enabling it does not
+lift the quarantine; only deleting it does. The host list in the API carries
+the reason as `quarantine`.
 
 Each conversion is written to the log (`hosts: host N (…) was a local host…`).
 A converted host is no longer the shared local host, so users whose role is
@@ -248,7 +254,11 @@ run the `docker compose` / `docker` CLI, which connects with the system `ssh`
 client; when a key is trusted here, Docker Commander hands that client a
 private `known_hosts` holding only that key, so a key trusted in the UI works
 without editing `~/.ssh/known_hosts`, and a stale entry there doesn't get in
-the way. Without a trusted key, the system `ssh` and `~/.ssh/known_hosts`
+the way. The trusted key is then the only thing that counts: settings in
+`~/.ssh/config` or `/etc/ssh/ssh_config` that would accept a key some other way
+(`VerifyHostKeyDNS`, `KnownHostsCommand`) or reuse an already open connection
+(`ControlMaster`/`ControlPath`) are switched off for these connections. Other
+settings, such as the user, identity file or `ProxyJump`, still apply. Without a trusted key, the system `ssh` and `~/.ssh/known_hosts`
 decide. On Windows the CLI always uses `known_hosts`.
 
 Remote alerting and metrics work without extra setup: the engine watches every

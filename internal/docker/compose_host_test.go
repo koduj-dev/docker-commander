@@ -144,6 +144,9 @@ func TestComposeHostEnv_SSHPinnedKeyWrapper(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	prev := sshSupportsOption
+	sshSupportsOption = func(_, opt string) bool { return opt == "KnownHostsCommand=none" }
+	t.Cleanup(func() { sshSupportsOption = prev })
 
 	key, line := pinnedHostKey(t)
 	env, cleanup, err := ComposeHostEnv(&store.Host{Kind: "ssh", Name: "prod", Address: "deploy@host.lan:2222", HostKey: line})
@@ -176,6 +179,10 @@ func TestComposeHostEnv_SSHPinnedKeyWrapper(t *testing.T) {
 	args := strings.Split(strings.TrimSpace(string(raw)), "\n")
 	want := []string{"-o", "UserKnownHostsFile=" + filepath.Join(dir, "known_hosts"),
 		"-o", "GlobalKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=yes",
+		// Nothing in ssh_config may add trust or skip the check (Codex review
+		// 2026-12-06 #7).
+		"-o", "VerifyHostKeyDNS=no", "-o", "CheckHostIP=no", "-o", "UpdateHostKeys=no",
+		"-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "KnownHostsCommand=none",
 		"-T", "deploy@host.lan", "docker", "system", "dial-stdio"}
 	if strings.Join(args, " ") != strings.Join(want, " ") {
 		t.Fatalf("real ssh got %q\nwant %q", args, want)
@@ -208,6 +215,48 @@ func TestComposeHostEnv_SSHPinnedKeyWrapper(t *testing.T) {
 	cleanup()
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Errorf("cleanup must remove the wrapper dir, stat err = %v", err)
+	}
+}
+
+// An OpenSSH older than 8.5 refuses KnownHostsCommand as an unknown option, so
+// it is passed only to a client that accepts it; the rest always are.
+func TestPinnedTrustOptions_KnownHostsCommandOnlyWhenSupported(t *testing.T) {
+	prev := sshSupportsOption
+	t.Cleanup(func() { sshSupportsOption = prev })
+	sshSupportsOption = func(string, string) bool { return false }
+	old := pinnedTrustOptions("ssh")
+	if strings.Contains(old, "KnownHostsCommand") {
+		t.Errorf("an old ssh got KnownHostsCommand and would refuse to run: %q", old)
+	}
+	for _, o := range []string{"VerifyHostKeyDNS=no", "ControlPath=none", "ControlMaster=no", "StrictHostKeyChecking=yes"} {
+		if !strings.Contains(old, "-o "+o) {
+			t.Errorf("missing %s for an old ssh: %q", o, old)
+		}
+	}
+	sshSupportsOption = func(string, string) bool { return true }
+	if !strings.Contains(pinnedTrustOptions("ssh"), "-o KnownHostsCommand=none") {
+		t.Error("a current ssh must get KnownHostsCommand=none")
+	}
+}
+
+// The probe itself, against the ssh on this machine if there is one: a real
+// option is accepted, a made-up one is not.
+func TestSSHSupportsOption_RealClient(t *testing.T) {
+	realSSH, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Skip("no ssh client")
+	}
+	if !sshSupportsOption(realSSH, "ControlPath=none") {
+		t.Error("ssh -G refused ControlPath=none")
+	}
+	if sshSupportsOption(realSSH, "DcNoSuchOption=1") {
+		t.Error("the probe accepted an option ssh does not know")
+	}
+	// Every option the wrapper passes must be one this ssh accepts, or every
+	// deploy through the wrapper fails before connecting.
+	args := append([]string{"-G", "-F", "/dev/null"}, strings.Fields(pinnedTrustOptions(realSSH))...)
+	if out, err := exec.Command(realSSH, append(args, "dc.invalid")...).CombinedOutput(); err != nil {
+		t.Errorf("ssh refused the wrapper's options: %v\n%s", err, out)
 	}
 }
 

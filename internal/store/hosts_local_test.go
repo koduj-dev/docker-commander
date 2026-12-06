@@ -110,6 +110,11 @@ func TestMigrateStrayLocalHosts(t *testing.T) {
 		if h.Kind != kind || h.Address != addr || h.Disabled != disabled {
 			t.Errorf("host %d = kind %q addr %q disabled %v; want %q %q %v", id, h.Kind, h.Address, h.Disabled, kind, addr, disabled)
 		}
+		// A row disabled by the migration can't be dialled as stored, so it is
+		// quarantined too; a converted row that works is not.
+		if (h.Quarantine != "") != disabled {
+			t.Errorf("host %d quarantine = %q; want quarantined=%v", id, h.Quarantine, disabled)
+		}
 		if kind == "tcp" && s.NormalizeHostID(ctx, id) != id {
 			t.Errorf("SECURITY: migrated host %d still normalises to the shared local host", id)
 		}
@@ -152,8 +157,16 @@ func TestMigrateStrayLocalHosts_EnvTLSDisablesTCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	h, _ := s.HostByID(ctx, tlsRow)
-	if h.Kind != "tcp" || !h.Disabled {
-		t.Errorf("SECURITY: tcp:// row with env TLS = kind %q disabled %v; want tcp + disabled (it would dial without TLS)", h.Kind, h.Disabled)
+	if h.Kind != "tcp" || !h.Disabled || h.Quarantine == "" {
+		t.Errorf("SECURITY: tcp:// row with env TLS = kind %q disabled %v quarantine %q; want tcp + disabled + quarantined (it would dial without TLS)", h.Kind, h.Disabled, h.Quarantine)
+	}
+	// Enabling it again (the Hosts page toggle) must not lift the quarantine:
+	// that would dial the daemon in plain HTTP after all.
+	if err := s.SetHostDisabled(ctx, tlsRow, false); err != nil {
+		t.Fatal(err)
+	}
+	if h, _ := s.HostByID(ctx, tlsRow); h.Quarantine == "" {
+		t.Error("SECURITY: enabling the host lifted its quarantine")
 	}
 	if !strings.Contains(strings.Join(msgs, "\n"), "certificate") {
 		t.Errorf("the log should ask for the certificates, got %q", msgs)

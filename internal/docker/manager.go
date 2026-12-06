@@ -95,6 +95,9 @@ func (m *Manager) Client(ctx context.Context, hostID int64) (*client.Client, err
 	if err != nil {
 		return nil, err
 	}
+	if err := refuseQuarantined(h); err != nil {
+		return nil, err
+	}
 	c, closer, err := m.newClient(h)
 	if err != nil {
 		return nil, err
@@ -121,6 +124,19 @@ func (m *Manager) Client(ctx context.Context, hostID int64) (*client.Client, err
 		m.closers[hostID] = closer
 	}
 	return c, nil
+}
+
+// ErrHostQuarantined refuses any connection to a host whose stored settings are
+// known not to reach its daemon safely (store.Host.Quarantine) — for example a
+// converted local row that relied on TLS from the environment, which as a tcp
+// host would be dialled in plain HTTP.
+var ErrHostQuarantined = errors.New("this host is quarantined")
+
+func refuseQuarantined(h *store.Host) error {
+	if h != nil && h.Quarantine != "" {
+		return fmt.Errorf("%w: %s", ErrHostQuarantined, h.Quarantine)
+	}
+	return nil
 }
 
 // ErrNoLocalHost is returned for host 0 when the store has no local host row
