@@ -281,23 +281,30 @@ var (
 // MaxZipEntries entries or maxZipDirectoryBytes.
 var ErrArchiveTooManyEntries = errors.New("archive has too many entries")
 
-// checkZipDirectory walks the zip's central directory the way zip.NewReader
-// will, and refuses one over MaxZipEntries entries or maxZipDirectoryBytes.
+// ErrNotAZip is returned by CheckZip for a file whose end record and
+// directory it cannot locate; zip.NewReader would reject it too.
+var ErrNotAZip = errors.New("not a valid .zip archive")
+
+// CheckZip walks the zip's central directory the way zip.NewReader will, and
+// refuses one over MaxZipEntries entries or maxZipDirectoryBytes. Call it
+// before zip.NewReader on any uploaded zip.
 //
 // The end record's own count cannot be trusted: zip.NewReader reads headers
 // until the first bad signature and compares the count only modulo 65536, so
 // an archive declaring 5 entries can carry 65,541. So the start is found
 // exactly as archive/zip finds it (end record, zip64 record, base offset and
-// its fallback to 0) and the headers are counted. Anything the walk can't make
-// sense of is left for zip.NewReader to reject.
+// its fallback to 0) and the headers are counted. A file whose directory can't
+// be located is refused as ErrNotAZip rather than handed on: zip.NewReader
+// errors on every such file, and a gap between the two parsers is exactly how
+// a crafted archive slips past.
 //
 // zip.NewReader also preallocates the declared count when the file is big
 // enough to hold that many headers, so a declared count over the limit is
 // refused too, whatever the walk finds.
-func checkZipDirectory(r io.ReaderAt, size int64) error {
+func CheckZip(r io.ReaderAt, size int64) error {
 	starts, records, ok := zipDirectoryStarts(r, size)
 	if !ok {
-		return nil
+		return ErrNotAZip
 	}
 	if records > MaxZipEntries {
 		return fmt.Errorf("%w: it declares %d entries, the limit is %d", ErrArchiveTooManyEntries, records, MaxZipEntries)
@@ -391,7 +398,10 @@ func zipDirectoryStarts(r io.ReaderAt, size int64) ([]int64, uint64, bool) {
 			}
 			if binary.LittleEndian.Uint32(lb) == zip64LocSig &&
 				binary.LittleEndian.Uint32(lb[4:]) == 0 &&
-				binary.LittleEndian.Uint32(lb[16:]) == 1 {
+				binary.LittleEndian.Uint32(lb[16:]) == 1 &&
+				// archive/zip reads the offset as int64 and ignores the zip64
+				// record when that is negative, keeping the classic values.
+				int64(binary.LittleEndian.Uint64(lb[8:])) >= 0 {
 				p := int64(binary.LittleEndian.Uint64(lb[8:]))
 				eb := make([]byte, zip64EndLen)
 				if _, err := r.ReadAt(eb, p); err != nil || binary.LittleEndian.Uint32(eb) != zip64EndSig {
@@ -465,7 +475,7 @@ func zipToTar(body io.Reader) (io.ReadCloser, error) {
 	// zip.NewReader allocates a record for every entry of the central
 	// directory before returning, and empty files and folders cost nothing
 	// against maxExtractBytes — so the directory is sized up first.
-	if err := checkZipDirectory(spool, size); err != nil {
+	if err := CheckZip(spool, size); err != nil {
 		spool.Close()
 		return nil, err
 	}

@@ -44,6 +44,12 @@ func parseRecoveryBundle(data []byte, pass string) (*recoveryManifest, *zip.Read
 		zipBytes = rest
 	}
 
+	if err := docker.CheckZip(bytes.NewReader(zipBytes), int64(len(zipBytes))); err != nil {
+		if errors.Is(err, docker.ErrArchiveTooManyEntries) {
+			return nil, nil, fmt.Errorf("bundle %w", err)
+		}
+		return nil, nil, errors.New("not a valid bundle archive")
+	}
 	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
 	if err != nil {
 		return nil, nil, errors.New("not a valid bundle archive")

@@ -199,6 +199,11 @@ func (s *Server) loadRevisionZip(p *store.Project, revision int) (*zip.Reader, e
 	if err != nil {
 		return nil, fmt.Errorf("this revision's file snapshot could not be read: %w", err)
 	}
+	// The snapshot is ours, but its contents are the project's files: size
+	// the directory up like any other zip before zip.NewReader allocates it.
+	if err := docker.CheckZip(bytes.NewReader(data), int64(len(data))); err != nil {
+		return nil, fmt.Errorf("this revision's file snapshot can't be opened: %w", err)
+	}
 	return zip.NewReader(bytes.NewReader(data), int64(len(data)))
 }
 

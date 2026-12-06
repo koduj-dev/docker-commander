@@ -56,7 +56,7 @@ func TestZipCheckWalksBothStartsOfTheBaseOffsetFallback(t *testing.T) {
 	if err != nil || uint64(len(zr.File)) <= MaxZipEntries {
 		t.Fatalf("setup: zip.NewReader should read %d entries: err=%v", n, err)
 	}
-	if err := checkZipDirectory(bytes.NewReader(data), int64(len(data))); !errors.Is(err, ErrArchiveTooManyEntries) {
+	if err := CheckZip(bytes.NewReader(data), int64(len(data))); !errors.Is(err, ErrArchiveTooManyEntries) {
 		t.Fatalf("the decoy steered the check past %d entries: %v", len(zr.File), err)
 	}
 }
@@ -100,7 +100,7 @@ func TestZipCheckRefusesAnOverstatedZip64Count(t *testing.T) {
 	if zr, err := zip.NewReader(f, size); err != nil || cap(zr.File) < int(recs) {
 		t.Fatalf("setup: zip.NewReader should preallocate the declared %d records: err=%v", recs, err)
 	}
-	if err := checkZipDirectory(f, size); !errors.Is(err, ErrArchiveTooManyEntries) {
+	if err := CheckZip(f, size); !errors.Is(err, ErrArchiveTooManyEntries) {
 		t.Fatalf("a zip64 count of %d over one entry was accepted: %v", recs, err)
 	}
 }
@@ -115,7 +115,7 @@ func TestZipCheckAcceptsOrdinaryZip64(t *testing.T) {
 	}
 	_ = w.SetComment("go writer zip64")
 	_ = w.Close()
-	if err := checkZipDirectory(bytes.NewReader(gw.Bytes()), int64(gw.Len())); err != nil {
+	if err := CheckZip(bytes.NewReader(gw.Bytes()), int64(gw.Len())); err != nil {
 		t.Errorf("70,000 entries refused: %v", err)
 	}
 	gw.Reset()
@@ -124,7 +124,7 @@ func TestZipCheckAcceptsOrdinaryZip64(t *testing.T) {
 		_, _ = w.Create(fmt.Sprintf("%d", i))
 	}
 	_ = w.Close()
-	if err := checkZipDirectory(bytes.NewReader(gw.Bytes()), int64(gw.Len())); err == nil {
+	if err := CheckZip(bytes.NewReader(gw.Bytes()), int64(gw.Len())); err == nil {
 		t.Error("100,001 entries not refused")
 	}
 }
@@ -165,7 +165,68 @@ func TestZipCheckWalksTheZip64FallbackStart(t *testing.T) {
 	if err != nil || len(zr.File) != n {
 		t.Fatalf("setup: archive/zip should take the fallback and read %d entries: err=%v", n, err)
 	}
-	if err := checkZipDirectory(bytes.NewReader(data), int64(len(data))); !errors.Is(err, ErrArchiveTooManyEntries) {
+	if err := CheckZip(bytes.NewReader(data), int64(len(data))); !errors.Is(err, ErrArchiveTooManyEntries) {
 		t.Fatalf("the zip64 fallback start was not walked: %v", err)
+	}
+}
+
+// A zip64 locator offset of 1<<63 or more is negative to archive/zip, which
+// then ignores the zip64 record and reads the classic values — and every one
+// of 131,071 entries. The check must follow it there, not give up.
+func TestZipCheckFollowsANegativeZip64Locator(t *testing.T) {
+	var b bytes.Buffer
+	const n = 131071 // n % 65536 == 0xffff, the classic count
+	one := pocDirHeader("a", 0, nil)
+	for range n {
+		b.Write(one)
+	}
+	dirSize := b.Len()
+	loc := make([]byte, 20)
+	binary.LittleEndian.PutUint32(loc[0:], 0x07064b50)
+	binary.LittleEndian.PutUint64(loc[8:], 1<<63)
+	binary.LittleEndian.PutUint32(loc[16:], 1)
+	b.Write(loc)
+	b.Write(pocEOCD(0xffff, uint32(dirSize+20), 0)) // base offset 0
+	data := b.Bytes()
+
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil || len(zr.File) != n {
+		t.Fatalf("setup: archive/zip should read %d entries: %v", n, err)
+	}
+	if err := CheckZip(bytes.NewReader(data), int64(len(data))); !errors.Is(err, ErrArchiveTooManyEntries) {
+		t.Fatalf("a negative zip64 locator let %d entries through: %v", n, err)
+	}
+}
+
+// Whatever the check can't locate a directory in is refused, not handed on:
+// zip.NewReader rejects each of these too, and a gap between the two parsers
+// is how the bypasses above worked.
+func TestZipCheckRefusesWhatItCannotParse(t *testing.T) {
+	good := emptyEntriesZip(t, 3, 0)
+	end := bytes.LastIndex(good, []byte("PK\x05\x06"))
+	badSize := append([]byte{}, good...)
+	binary.LittleEndian.PutUint32(badSize[end+12:], uint32(len(good)+10)) // directory before the file start
+	zip64Broken := func() []byte {
+		z := append([]byte{}, emptyEntriesZip(t, 65536, 0)...)
+		e := bytes.LastIndex(z, []byte("PK\x05\x06"))
+		loc := e - 20
+		binary.LittleEndian.PutUint64(z[loc+8:], 10) // points at no zip64 record
+		return z
+	}()
+	for name, data := range map[string][]byte{
+		"junk":                []byte("definitely not a zip archive at all"),
+		"empty":               {},
+		"truncated end":       good[:len(good)-5],
+		"directory too big":   badSize,
+		"broken zip64 record": zip64Broken,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := zip.NewReader(bytes.NewReader(data), int64(len(data))); err == nil {
+				t.Fatal("setup: archive/zip should reject it too")
+			}
+			if err := CheckZip(bytes.NewReader(data), int64(len(data))); !errors.Is(err, ErrNotAZip) {
+				t.Fatalf("want ErrNotAZip, got %v", err)
+			}
+		})
 	}
 }
