@@ -11,8 +11,8 @@ All notable changes to Docker Commander are documented here. The format follows
 - **Host scope of combined roles.** A user holding a writable role on some hosts
   and a read-only role on others could change things on the read-only hosts too.
   Writes now need a writable grant on the host they target, and a role's
-  sections and hosts are saved together. The host, project, alert and audit
-  lists and container metrics history follow their own section's host scope,
+  sections and hosts are saved together. The project, alert and audit lists and
+  container metrics history follow their own section's host scope,
   and alert rules, which apply to every host, need alerts write on every host
   (GHSA-q958-wv77-w8v9, GHSA-8p2j-cx9q-w3xj).
 

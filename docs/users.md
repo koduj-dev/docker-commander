@@ -121,11 +121,12 @@ metrics history is refused even if you know the container id. Per-host views
 (dashboard counts, disk usage, published ports, topology, the events feed) are
 each checked against the host they name.
 
-Each list follows the scope of **its own** section: your *hosts* grant decides
-which hosts are listed, *projects* which projects, *alerts* which alerts you see
-and can acknowledge, *audit* which audit entries, and *containers* whose metrics
-history you can read. Reach in another section, such as containers on every
-host, doesn't widen them.
+Each list follows the scope of **its own** section: *projects* decides which
+projects are listed, *alerts* which alerts you see and can acknowledge, *audit*
+which audit entries, and *containers* whose metrics history you can read. Reach
+in another section, such as containers on every host, doesn't widen them. The
+host list (and the host switcher) is the exception: it shows every host you can
+work with in any section.
 
 **Changes that apply to every host need write on every host.** An alert rule
 names no host and runs on all of them, so creating, editing, switching off,
