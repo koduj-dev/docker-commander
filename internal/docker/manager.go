@@ -188,13 +188,17 @@ func (m *Manager) Disconnect(hostID int64) {
 	m.dropLocked(hostID)
 }
 
-// evict drops the cached client for a host whose connection looks dead (the
-// health check's Ping failed). Unlike Disconnect the settings are unchanged, so
-// a dial in flight is still good: on a flapping host, invalidating it would
-// fail every in-flight SSH dial with "host changed".
-func (m *Manager) evict(hostID int64) {
+// evictClient drops the cached client for a host whose connection looks dead
+// (the health check's Ping failed on cli), and only while that is still cli.
+// Unlike Disconnect the settings are unchanged, so a dial in flight is still
+// good: on a flapping host, invalidating it would fail every in-flight SSH
+// dial with "host changed".
+func (m *Manager) evictClient(hostID int64, cli *client.Client) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.clients[hostID] != cli {
+		return
+	}
 	m.dropLocked(hostID)
 }
 

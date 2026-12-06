@@ -4,7 +4,9 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -104,3 +106,122 @@ func TestZipToTarAcceptsAnUploadLargerThanTheOldMemoryCap(t *testing.T) {
 type zeroes struct{}
 
 func (zeroes) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+// emptyEntriesZip builds a zip of n empty files — the shape that costs no
+// extract budget but a record each in zip.NewReader's directory.
+func emptyEntriesZip(t *testing.T, n int, nameLen int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	pad := strings.Repeat("n", nameLen)
+	for i := range n {
+		if _, err := zw.CreateHeader(&zip.FileHeader{Name: fmt.Sprintf("%s%07d", pad, i), Method: zip.Store}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func lowerZipLimits(t *testing.T, entries, dirBytes uint64) {
+	t.Helper()
+	oe, od := MaxZipEntries, maxZipDirectoryBytes
+	MaxZipEntries, maxZipDirectoryBytes = entries, dirBytes
+	t.Cleanup(func() { MaxZipEntries, maxZipDirectoryBytes = oe, od })
+}
+
+// The extract budget never sees empty entries, yet zip.NewReader allocates a
+// record for each before returning: the directory is sized up first.
+func TestZipToTarRefusesTooManyEntries(t *testing.T) {
+	lowerZipLimits(t, 50, 64<<20)
+	if _, err := zipToTar(bytes.NewReader(emptyEntriesZip(t, 50, 0))); err != nil {
+		t.Fatalf("an archive at the limit should pass: %v", err)
+	}
+	_, err := zipToTar(bytes.NewReader(emptyEntriesZip(t, 51, 0)))
+	if !errors.Is(err, ErrArchiveTooManyEntries) {
+		t.Fatalf("want too many entries, got %v", err)
+	}
+}
+
+// Few entries with huge names inflate the directory just the same.
+func TestZipToTarRefusesAnOversizedDirectory(t *testing.T) {
+	lowerZipLimits(t, 100_000, 4<<10)
+	_, err := zipToTar(bytes.NewReader(emptyEntriesZip(t, 20, 500)))
+	if !errors.Is(err, ErrArchiveTooManyEntries) || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("want the directory refused, got %v", err)
+	}
+}
+
+// Past 65535 entries the classic end record saturates at 0xFFFF and the real
+// count is in the zip64 record; reading only the former would let any count
+// through.
+func TestZipToTarReadsTheZip64EntryCount(t *testing.T) {
+	lowerZipLimits(t, 65535, 64<<20)
+	_, err := zipToTar(bytes.NewReader(emptyEntriesZip(t, 65536, 0)))
+	if !errors.Is(err, ErrArchiveTooManyEntries) {
+		t.Fatalf("want the zip64 count refused, got %v", err)
+	}
+}
+
+// zip.NewReader reads directory headers until the first bad signature and
+// checks the declared count only modulo 65536, so an end record claiming 5
+// entries passes for 65,541 of them. The limit must count what is there.
+func TestZipToTarCountsEntriesNotTheDeclaredCount(t *testing.T) {
+	z := emptyEntriesZip(t, 65541, 0)
+	end := bytes.LastIndex(z, []byte("PK\x05\x06"))
+	if end < 0 {
+		t.Fatal("no end record")
+	}
+	binary.LittleEndian.PutUint16(z[end+8:], 5)    // entries on this disk
+	binary.LittleEndian.PutUint16(z[end+10:], 5)   // entries in total
+	binary.LittleEndian.PutUint32(z[end+12:], 100) // directory size
+	zr, err := zip.NewReader(bytes.NewReader(z), int64(len(z)))
+	if err != nil || len(zr.File) != 65541 {
+		t.Fatalf("setup: archive/zip should accept the forged count and list every entry: %v", err)
+	}
+
+	lowerZipLimits(t, 1000, 64<<20)
+	_, err = zipToTar(bytes.NewReader(z))
+	if !errors.Is(err, ErrArchiveTooManyEntries) {
+		t.Fatalf("a forged entry count got past the limit: %v", err)
+	}
+}
+
+// The directory byte limit applies to what is walked, not the declared size.
+func TestZipToTarMeasuresTheDirectoryItWalks(t *testing.T) {
+	z := emptyEntriesZip(t, 40, 500)
+	end := bytes.LastIndex(z, []byte("PK\x05\x06"))
+	binary.LittleEndian.PutUint32(z[end+12:], 10) // directory size claims 10 bytes
+	lowerZipLimits(t, 100_000, 4<<10)
+	if _, err := zipToTar(bytes.NewReader(z)); !errors.Is(err, ErrArchiveTooManyEntries) {
+		t.Fatalf("an understated directory size got past the limit: %v", err)
+	}
+}
+
+// Data before the archive (a self-extractor stub) gives a real base offset,
+// which archive/zip keeps; with the classic size and offset saturated only the
+// zip64 record locates the directory.
+func TestZipToTarFindsTheDirectoryBehindAPrefix(t *testing.T) {
+	inner := emptyEntriesZip(t, 65541, 0)
+	end := bytes.LastIndex(inner, []byte("PK\x05\x06"))
+	binary.LittleEndian.PutUint32(inner[end+12:], 0xFFFFFFFF)
+	binary.LittleEndian.PutUint32(inner[end+16:], 0xFFFFFFFF)
+	// The zip64 record declares 5 entries (65,541 modulo 65,536, all that
+	// archive/zip checks), so only walking the directory finds the rest.
+	loc := end - 20
+	z64 := int(binary.LittleEndian.Uint64(inner[loc+8:]))
+	binary.LittleEndian.PutUint64(inner[z64+24:], 5)
+	binary.LittleEndian.PutUint64(inner[z64+32:], 5)
+	// The zip64 locator holds an absolute offset, as a self-extractor writes it.
+	binary.LittleEndian.PutUint64(inner[loc+8:], uint64(z64)+1000)
+	z := append(bytes.Repeat([]byte{'#'}, 1000), inner...)
+	if zr, err := zip.NewReader(bytes.NewReader(z), int64(len(z))); err != nil || len(zr.File) != 65541 {
+		t.Fatalf("setup: archive/zip should read the prefixed archive: %v", err)
+	}
+	lowerZipLimits(t, 1000, 64<<20)
+	if _, err := zipToTar(bytes.NewReader(z)); !errors.Is(err, ErrArchiveTooManyEntries) {
+		t.Fatalf("the directory behind a prefix was not walked: %v", err)
+	}
+}

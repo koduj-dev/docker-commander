@@ -252,7 +252,11 @@ func (m *Manager) Ping(ctx context.Context, hostID int64) error {
 		// Eviction happens here, in the health loop's own call, because that is
 		// the one path guaranteed to run again: a reconnect costs one dial on the
 		// next 30-second sweep, and a healthy host never reaches this branch.
-		m.evict(hostID)
+		//
+		// Only this client: the ping can outlive it (a host edit, an earlier
+		// eviction), and its late failure must not throw away the replacement
+		// that is already connected.
+		m.evictClient(hostID, cli)
 		return err
 	}
 	return nil

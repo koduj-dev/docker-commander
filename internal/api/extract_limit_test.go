@@ -115,3 +115,39 @@ func TestExtractTarOverTheArchiveLimitIs413(t *testing.T) {
 		})
 	}
 }
+
+// A zip with too many entries is refused like an oversized one: a 413 that
+// says why, not an error inside a 200.
+func TestExtractZipWithTooManyEntriesIs413(t *testing.T) {
+	old := docker.MaxZipEntries
+	docker.MaxZipEntries = 10
+	t.Cleanup(func() { docker.MaxZipEntries = old })
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if err := st.EnsureLocalHost(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{cfg: config.Config{DataDir: t.TempDir()}, store: st, docker: docker.NewManager(st)}
+
+	var z bytes.Buffer
+	zw := zip.NewWriter(&z)
+	for i := range 11 {
+		_, _ = zw.CreateHeader(&zip.FileHeader{Name: fmt.Sprintf("e%d", i), Method: zip.Store})
+	}
+	_ = zw.Close()
+
+	r := httptest.NewRequest("POST", "/api/containers/abc/files/extract?path=/tmp&name=a.zip", bytes.NewReader(z.Bytes()))
+	r = withURLParam(r, "id", "abc")
+	w := httptest.NewRecorder()
+	srv.handleExtractFile(w, r)
+	if w.Code != 413 {
+		t.Fatalf("status = %d, want 413: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "too many entries") {
+		t.Errorf("the error should say why: %s", w.Body.String())
+	}
+}

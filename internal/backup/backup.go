@@ -16,16 +16,23 @@ package backup
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
+
+	_ "modernc.org/sqlite" // checks the restored database before it replaces the live one
 
 	"github.com/koduj-dev/docker-commander/internal/passphrase"
 )
@@ -399,7 +406,142 @@ func RestoreWithReport(archive, dataDir, pass string, force bool) (*RestoreRepor
 	if err := extract(payload, staging); err != nil {
 		return nil, err
 	}
+	// Nothing of the old installation is touched until the archive has proved
+	// complete: a backup without a usable database would otherwise replace the
+	// projects and leave the old database in place.
+	if err := checkStagedDB(staging); err != nil {
+		return nil, err
+	}
+	if err := syncTree(staging); err != nil {
+		return nil, fmt.Errorf("backup: cannot flush the unpacked archive to disk: %w", err)
+	}
 	return swapIn(dataDir, staging)
+}
+
+// checkStagedDB refuses a staging folder without a readable database.
+func checkStagedDB(staging string) error {
+	p := filepath.Join(staging, dbFileName)
+	fi, err := os.Lstat(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("backup: the archive has no %s, so it is not a complete backup — nothing was changed", dbFileName)
+	}
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("backup: %s in the archive is not a regular file — nothing was changed", dbFileName)
+	}
+	if err := validateDB(p); err != nil {
+		return fmt.Errorf("backup: the database in the archive is unreadable — nothing was changed: %w", err)
+	}
+	// A backup never carries them (Create writes one VACUUM INTO copy). One in
+	// the archive would go in unchecked — the check above opens the database
+	// immutable, past any -wal — and SQLite would replay it on the next open.
+	for _, suf := range sqliteSidecars {
+		if _, err := os.Lstat(p + suf); err == nil {
+			return fmt.Errorf("backup: the archive carries %s, which no backup contains — nothing was changed", dbFileName+suf)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateDB checks a database file; tests whose fixtures are not real SQLite
+// files swap it.
+var validateDB = sqliteIntegrityCheck
+
+var sqliteHeader = []byte("SQLite format 3\x00")
+
+// sqliteIntegrityCheck opens path read-only and runs PRAGMA integrity_check.
+// A backup database is small and this runs once per restore, so the full
+// check (quick_check skips index-versus-table consistency) is affordable.
+func sqliteIntegrityCheck(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	head := make([]byte, len(sqliteHeader))
+	_, err = io.ReadFull(f, head)
+	f.Close()
+	if err != nil || !bytes.Equal(head, sqliteHeader) {
+		return errors.New("not an SQLite database")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	slash := filepath.ToSlash(abs)
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash // C:/... on Windows
+	}
+	// immutable: nothing else has this file open, and the check must not
+	// create -wal/-shm files next to it.
+	dsn := (&url.URL{Scheme: "file", Path: slash, RawQuery: "mode=ro&immutable=1"}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	rows, err := db.Query(`PRAGMA integrity_check`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var problems []string
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			return err
+		}
+		if line != "ok" {
+			problems = append(problems, line)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("integrity_check: %s", strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// syncFile and syncDir flush to disk; a test swaps them to check the order.
+var (
+	syncFile = func(f *os.File) error { return f.Sync() }
+	syncDir  = syncDirOS
+)
+
+// syncDirOS makes a directory's entries (creations, renames, removals)
+// durable. Windows has no directory fsync, and some filesystems refuse it.
+func syncDirOS(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	if err := d.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, errors.ErrUnsupported) {
+		return err
+	}
+	return nil
+}
+
+// syncTree flushes every directory under root (extract already synced the
+// files), so the staged copy is on disk before it replaces anything.
+func syncTree(root string) error {
+	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return syncDir(p)
+		}
+		return nil
+	})
 }
 
 // swapIn replaces the installation in dataDir with the one unpacked in staging.
@@ -431,13 +573,16 @@ func swapIn(dataDir, staging string) (*RestoreReport, error) {
 	for _, d := range dataDirEntries {
 		add(d)
 	}
+	// The database by its configured name, not whatever the archive calls it.
+	add(dbFileName)
 	for _, suf := range sqliteSidecars {
 		add(dbFileName + suf)
 	}
 
 	rep := &RestoreReport{}
 	var asideMoved, swappedIn []string
-	// undo puts everything back; it reports whether that fully worked.
+	// undo puts everything back; it reports whether that fully worked. The
+	// marker goes only once the reverse moves are on disk.
 	undo := func() bool {
 		ok := true
 		for i := len(swappedIn) - 1; i >= 0; i-- {
@@ -452,14 +597,19 @@ func swapIn(dataDir, staging string) (*RestoreReport, error) {
 				ok = false
 			}
 		}
-		if ok && rep.MovedAside != "" {
-			_ = os.Remove(rep.MovedAside)
-			rep.MovedAside = ""
+		if !ok {
+			return false
 		}
-		if ok {
-			_ = os.Remove(filepath.Join(dataDir, RestoreMarker))
+		for _, d := range []string{rep.MovedAside, staging, dataDir} {
+			if err := syncDir(d); err != nil {
+				return false // the marker stays: the put-back may not be on disk
+			}
 		}
-		return ok
+		_ = os.Remove(rep.MovedAside)
+		rep.MovedAside = ""
+		_ = os.Remove(filepath.Join(dataDir, RestoreMarker))
+		_ = syncDir(dataDir)
+		return true
 	}
 	fail := func(err error) (*RestoreReport, error) {
 		if undo() {
@@ -468,25 +618,27 @@ func swapIn(dataDir, staging string) (*RestoreReport, error) {
 		return rep, fmt.Errorf("%w — and putting the previous installation back failed too: what could not be moved back is in %s", err, rep.MovedAside)
 	}
 
+	// The marker goes down, durably, before the first change to the data dir
+	// — also when there is nothing to move aside. Restoring into an empty dir
+	// installs the database before the project folders; a crash in between
+	// would otherwise leave a half installation the server opens.
+	aside, err := os.MkdirTemp(dataDir, "pre-restore-"+time.Now().UTC().Format("20060102-150405")+"-")
+	if err != nil {
+		return nil, fmt.Errorf("backup: cannot create a folder for the replaced installation: %w", err)
+	}
+	rep.MovedAside = aside
+	if err := writeRestoreMarker(dataDir, aside); err != nil {
+		_ = os.Remove(filepath.Join(dataDir, RestoreMarker))
+		_ = os.Remove(aside)
+		rep.MovedAside = ""
+		return nil, fmt.Errorf("backup: cannot write %s: %w", RestoreMarker, err)
+	}
+
 	for _, name := range old {
 		if _, err := os.Lstat(filepath.Join(dataDir, name)); errors.Is(err, fs.ErrNotExist) {
 			continue
 		} else if err != nil {
 			return fail(err)
-		}
-		if rep.MovedAside == "" {
-			aside, err := os.MkdirTemp(dataDir, "pre-restore-"+time.Now().UTC().Format("20060102-150405")+"-")
-			if err != nil {
-				return nil, fmt.Errorf("backup: cannot create a folder for the replaced installation: %w", err)
-			}
-			rep.MovedAside = aside
-			// From the first move on the data dir is no longer the old
-			// installation; say where it went before touching anything.
-			if err := writeRestoreMarker(dataDir, aside); err != nil {
-				_ = os.Remove(aside)
-				rep.MovedAside = ""
-				return nil, fmt.Errorf("backup: cannot write %s: %w", RestoreMarker, err)
-			}
 		}
 		// Rename moves a symlink itself, never what it points at, and fails on a
 		// mount point — in both cases the old data stays where it is.
@@ -494,6 +646,16 @@ func swapIn(dataDir, staging string) (*RestoreReport, error) {
 			return fail(fmt.Errorf("backup: cannot move the existing %s aside (is it a mount point?) — move it away yourself or restore into an empty data dir: %w", name, err))
 		}
 		asideMoved = append(asideMoved, name)
+	}
+	// The marker on disk must never claim less than what was moved: flush
+	// the moves before the new installation starts arriving.
+	if len(asideMoved) > 0 {
+		if err := syncDir(rep.MovedAside); err != nil {
+			return fail(fmt.Errorf("backup: cannot flush %s to disk: %w", rep.MovedAside, err))
+		}
+		if err := syncDir(dataDir); err != nil {
+			return fail(fmt.Errorf("backup: cannot flush %s to disk: %w", dataDir, err))
+		}
 	}
 	for _, e := range entries {
 		if err := rename(filepath.Join(staging, e.Name()), filepath.Join(dataDir, e.Name())); err != nil {
@@ -505,16 +667,28 @@ func swapIn(dataDir, staging string) (*RestoreReport, error) {
 	// otherwise leave root-owned 0700 folders the server can't write to.
 	for _, e := range entries {
 		from := dataDir
-		if seen[e.Name()] && rep.MovedAside != "" {
+		if seen[e.Name()] {
 			if _, err := os.Lstat(filepath.Join(rep.MovedAside, e.Name())); err == nil {
 				from = filepath.Join(rep.MovedAside, e.Name())
 			}
 		}
 		inheritOwnership(from, filepath.Join(dataDir, e.Name()), from != dataDir)
 	}
+	// Only a swap that is on disk may drop the marker; if the flush fails the
+	// marker stays and the server refuses to start until someone looks.
+	if err := syncDir(dataDir); err != nil {
+		return rep, fmt.Errorf("backup: restored, but cannot flush %s to disk, so %s is kept — check the disk, then delete it: %w", dataDir, RestoreMarker, err)
+	}
 	if err := os.Remove(filepath.Join(dataDir, RestoreMarker)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return rep, fmt.Errorf("backup: restored, but cannot remove %s — delete it before starting the server: %w", RestoreMarker, err)
 	}
+	if len(asideMoved) == 0 {
+		_ = os.Remove(rep.MovedAside) // nothing was replaced
+		rep.MovedAside = ""
+	}
+	// Losing this removal to a crash only brings the marker back, which is the
+	// safe direction (the server refuses and explains), so a failure is ignored.
+	_ = syncDir(dataDir)
 	return rep, nil
 }
 
@@ -535,6 +709,11 @@ func CheckInterruptedRestore(dataDir string) error {
 		return fmt.Errorf("backup: cannot read %s: %w", marker, err)
 	}
 	aside := strings.TrimSpace(string(b))
+	if ents, err := os.ReadDir(aside); err == nil && len(ents) == 0 {
+		return fmt.Errorf("a restore into %s was interrupted and did not finish; the data dir held no previous installation, so it may hold part of the restored one.\n"+
+			"  To finish it: delete %s and the empty %s, then run the restore again with --force",
+			dataDir, marker, aside)
+	}
 	return fmt.Errorf("a restore into %s was interrupted and did not finish; the previous installation was moved to %s.\n"+
 		"  To undo it: move everything from %s back into %s (replacing what is there), then delete %s.\n"+
 		"  To finish it: delete %s and run the restore again with --force; the previous installation stays in %s until you delete it",
@@ -554,7 +733,12 @@ func writeRestoreMarker(dataDir, aside string) error {
 		f.Close()
 		return err
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	// The marker and the pre-restore folder must both be on disk before the
+	// first move; the caller removes the marker if this fails.
+	return syncDir(dataDir)
 }
 
 // rename is os.Rename; a test swaps it to inject a failure mid-swap.
@@ -600,6 +784,12 @@ func extract(r io.Reader, dataDir string) error {
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
+			// The tar end marker is not the end of the stream. Read on to the
+			// gzip footer, which is where the CRC and length are checked: an
+			// archive cut or damaged after the last entry must not pass.
+			if _, err := io.Copy(io.Discard, gz); err != nil {
+				return fmt.Errorf("backup: corrupt archive: %w", err)
+			}
 			return nil
 		}
 		if err != nil {
@@ -635,6 +825,10 @@ func extract(r io.Reader, dataDir string) error {
 				return err
 			}
 			if _, err := io.Copy(out, tr); err != nil {
+				out.Close()
+				return err
+			}
+			if err := syncFile(out); err != nil {
 				out.Close()
 				return err
 			}

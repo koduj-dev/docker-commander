@@ -225,6 +225,11 @@ becomes a new revision, so
 history only grows forward. The newest 50 revisions per project are kept by
 default ([Settings](settings.md), [Limits](limits.md)).
 
+A revision's files are kept as a zip, with the same limit as an uploaded zip:
+100,000 files and folders ([Limits](limits.md)). A deploy of a project folder
+over it is still recorded in the history, but marked as not restorable, with
+the reason; no snapshot is kept for it.
+
 ### Why `--build`
 
 `--build` makes "what's in the editor is what runs" true for a project with a

@@ -51,7 +51,8 @@ a moment before it would have succeeded.
 ## File browser
 - **Navigate** directories and **create** folders.
 - **Upload** one file at a time, or **Extract** an archive (`.zip`, `.tar`,
-  `.tar.gz`) into the current directory.
+  `.tar.gz`) into the current directory. A `.zip` may hold up to 100,000
+  entries.
 - **Download** a file (binary-safe), or the current folder as `.tar` with
   **Dir**, and **delete** files and folders.
 

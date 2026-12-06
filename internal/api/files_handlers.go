@@ -202,5 +202,9 @@ func extractTooLarge(w http.ResponseWriter, err error) bool {
 		writeErr(w, http.StatusRequestEntityTooLarge, docker.ArchiveTooLargeMessage())
 		return true
 	}
+	if errors.Is(err, docker.ErrArchiveTooManyEntries) {
+		writeErr(w, http.StatusRequestEntityTooLarge, err.Error())
+		return true
+	}
 	return false
 }

@@ -44,11 +44,33 @@ func parseRecoveryBundle(data []byte, pass string) (*recoveryManifest, *zip.Read
 		zipBytes = rest
 	}
 
+	if err := docker.CheckZip(bytes.NewReader(zipBytes), int64(len(zipBytes))); err != nil {
+		if errors.Is(err, docker.ErrArchiveTooManyEntries) {
+			return nil, nil, fmt.Errorf("bundle %w", err)
+		}
+		return nil, nil, errors.New("not a valid bundle archive")
+	}
 	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
 	if err != nil {
 		return nil, nil, errors.New("not a valid bundle archive")
 	}
-	mf, err := zr.Open("manifest.json")
+	// Looked up in zr.File, not with zr.Open: the fs.FS side of archive/zip
+	// first builds an index with a synthetic entry for every path prefix of
+	// every name, which deep names in an uploaded bundle make expensive.
+	var mfEntry *zip.File
+	for _, f := range zr.File {
+		if f.Name != "manifest.json" {
+			continue
+		}
+		if mfEntry != nil {
+			return nil, nil, errors.New("bundle has more than one manifest")
+		}
+		mfEntry = f
+	}
+	if mfEntry == nil {
+		return nil, nil, errors.New("bundle has no manifest")
+	}
+	mf, err := mfEntry.Open()
 	if err != nil {
 		return nil, nil, errors.New("bundle has no manifest")
 	}
