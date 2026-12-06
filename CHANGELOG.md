@@ -6,6 +6,14 @@ All notable changes to Docker Commander are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Routine Go, npm and GitHub Actions dependency updates, among them the Docker
+  client (moby API 1.57), the MCP Go SDK 1.9 and SQLite 1.64. The Topology
+  graph moves to React Flow 13; it keeps its dark theme and the same fit
+  padding. The test-only `ws` package goes to 8.23.1 (GHSA-37g9-w4hg-h9qr, a
+  dev dependency, not in the shipped binary).
+
 ### Fixed
 
 - **APT publish no longer fails when context-commander releases at the same
@@ -19,6 +27,12 @@ All notable changes to Docker Commander are documented here. The format follows
   deploys, builds and scans failed with *Host key verification failed*, because
   the `docker` CLI checked only `~/.ssh/known_hosts`. They now verify against
   the trusted key, like the rest of the app (#397).
+- **A backport release no longer replaces the newest version in APT and
+  Homebrew.** The APT publish used whatever release was marked latest instead of
+  the tag that triggered it, and the Homebrew formula was rewritten for every
+  tag, so tagging a patch for an older line would have downgraded `brew`
+  installs. Both now publish only the newest `vX.Y.Z`; a manual APT run for a
+  specific tag still goes ahead (#396).
 
 ## [1.7.4] — 2026-11-16
 
