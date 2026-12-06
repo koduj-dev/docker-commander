@@ -17,10 +17,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to (re)publish (default: the latest release)"
+        description: "Release tag to (re)publish (default: the newest vX.Y.Z release)"
         required: false
 
 # Single-writer: don't let two publishes race on the reprepro archive / git push.
+# GitHub keeps one waiting run per group and drops the older one, which is safe
+# only because every automatic run publishes the newest release.
 concurrency:
   group: apt-publish
   cancel-in-progress: false
@@ -57,26 +59,16 @@ jobs:
           RUN_TAG: ${{ github.event.workflow_run.head_branch }}
         run: |
           set -euo pipefail
-          # The manual input, else the tag whose Release run triggered this one
-          # — not "the latest release", which is a different tag when two
-          # releases land close together or for a backport (#396).
-          TAG="${TAG_INPUT:-${RUN_TAG:-}}"
-          if [ -z "$TAG" ]; then
-            TAG="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)"
-          fi
-          # The archive holds one version. An automatic run for a backport
-          # (v1.6.x after v1.7.x) must not try to replace the newer line; a
-          # manual run is the operator's explicit choice and goes ahead.
-          if [ "$GITHUB_EVENT_NAME" = "workflow_run" ]; then
-            rc=0
-            gh release list -R "$GITHUB_REPOSITORY" --limit 200 --json tagName -q '.[].tagName' \
-              | ./scripts/is-newest-release.sh "$TAG" || rc=$?
-            if [ "$rc" -eq 1 ]; then
-              echo "Skipping APT publish: ${TAG} is not the newest release"
-              exit 0
-            elif [ "$rc" -ne 0 ]; then
-              exit "$rc"
-            fi
+          # A manual run publishes the tag it names: the operator's explicit
+          # choice. Otherwise publish the newest release, not the tag whose
+          # Release run triggered this one: a backport must not replace the
+          # newer line, and the workflow's concurrency group keeps only one waiting
+          # run, so the run that survives must publish the newest (#396).
+          if [ -n "${TAG_INPUT:-}" ]; then
+            TAG="$TAG_INPUT"
+          else
+            TAG="$(./scripts/newest-release.sh)"
+            echo "Triggered by ${RUN_TAG:-a manual run}; the newest release is ${TAG}"
           fi
           echo "Publishing the APT repo for ${TAG}"
 

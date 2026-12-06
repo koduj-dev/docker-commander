@@ -11,12 +11,13 @@ on:
   push:
     tags: ["v*"]
 
-# Serialize release runs: the homebrew and apt jobs push to single-writer state
-# in other repos (the tap formula, the reprepro archive), so two overlapping
-# releases (a quick second tag, or a re-run) could collide on push. Queue them
-# instead of cancelling so an in-flight publish always finishes.
+# One group per tag: a re-run of the same tag waits for the first, while two
+# different tags build side by side. A shared group would be a queue of one:
+# GitHub keeps a single waiting run per group and cancels the older one, which
+# would drop a whole release when three tags land close together. The one
+# single-writer step here, the tap push, has its own group on the homebrew job.
 concurrency:
-  group: release-publish
+  group: release-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -141,13 +142,26 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # `latest` follows the newest release only. The default (latest=auto)
+      # would move it to any stable tag, including a backport (v1.6.7 after
+      # v1.7.4) (#396). A pre-release never is the newest stable release.
+      - id: newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$(./scripts/newest-release.sh "$GITHUB_REF_NAME")" = "$GITHUB_REF_NAME" ]; then
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "latest=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
-          # `latest` is left to the default flavor (latest=auto): it's applied
-          # only to stable semver tags, so a pre-release like v1.5.0-rc1 won't
-          # advance `latest`.
+          flavor: |
+            latest=${{ steps.newest.outputs.latest }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -172,6 +186,11 @@ jobs:
   homebrew:
     needs: release # the release (and its SHA256SUMS) must exist first
     runs-on: ubuntu-latest
+    # Single writer on the tap. The group keeps one waiting job and drops the
+    # older one, which is safe because every job publishes the newest release.
+    concurrency:
+      group: homebrew-tap
+      cancel-in-progress: false
     # Reads the release's SHA256SUMS; the tap push uses its own token.
     permissions:
       contents: read
@@ -187,20 +206,14 @@ jobs:
         if: ${{ env.TAP_TOKEN != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          # The tap carries one formula version: a backport (v1.6.x tagged
-          # after v1.7.x) must not downgrade it (#396).
-          rc=0
-          gh release list --limit 200 --json tagName -q '.[].tagName' \
-            | ./scripts/is-newest-release.sh "$VERSION" || rc=$?
-          if [ "$rc" -eq 1 ]; then
-            echo "Skipping the formula bump: ${VERSION} is not the newest release"
-            exit 0
-          elif [ "$rc" -ne 0 ]; then
-            exit "$rc"
-          fi
+          # The tap carries one formula version: the newest release, not
+          # necessarily this run's tag. A backport (v1.6.x tagged after v1.7.x)
+          # must not downgrade it, and a run dropped from the job's
+          # concurrency group must not leave the newest unpublished (#396).
+          VERSION="$(./scripts/newest-release.sh)"
+          echo "Run for ${GITHUB_REF_NAME}; the newest release is ${VERSION}"
           ver="${VERSION#v}"
           gh release download "$VERSION" -p SHA256SUMS -D /tmp
           sha() { awk -v f="dockercmd-$1" '$2==f {print $1}' /tmp/SHA256SUMS; }
