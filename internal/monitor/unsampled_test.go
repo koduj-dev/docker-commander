@@ -104,3 +104,34 @@ func TestUnsampledPollRestartsTheDurationClock(t *testing.T) {
 		t.Fatalf("fired on the first reading after a gap, counting the gap as over: %+v", evs)
 	}
 }
+
+// #389: keeping the open incident's clock across a gap is for THAT rule only.
+// A critical rule over the same metric must still restart, or a gap of failed
+// samples counts towards its escalation.
+func TestGapRestartsTheEscalatingRulesClock(t *testing.T) {
+	m, st, ctx := newAlertMonitor(t)
+	warn := addRule(t, st, ctx, "Mem warn", "warning", 5, "mem", 0)
+	crit := addRule(t, st, ctx, "Mem crit", "critical", 50, "mem", 0)
+	cs := busyContainer() // MEM 60 %: over both
+	m.ready(warn, cs.ID)
+	// Only the warning has served its duration: the warning incident opens.
+	m.evalResourceRules(ctx, snapOf(cs), hostsOf(cs))
+	if evs := events(t, st, ctx); len(evs) != 1 || evs[0].Severity != "warning" {
+		t.Fatalf("setup: want one warning firing, got %+v", evs)
+	}
+	m.ready(crit, cs.ID) // the critical rule's clock is now old too
+
+	failed := cs
+	failed.Sampled, failed.MemPercent = false, 0
+	m.evalResourceRules(ctx, snapOf(failed), hostsOf(failed))
+
+	m.evalResourceRules(ctx, snapOf(cs), hostsOf(cs))
+	for _, e := range events(t, st, ctx) {
+		if e.Kind == store.KindEscalated {
+			t.Fatalf("escalated on the first reading after a gap, counting the gap towards the critical rule: %+v", e)
+		}
+	}
+	if states, _ := st.ListAlertStates(ctx); len(states) != 1 || states[0].Severity != "warning" {
+		t.Errorf("the warning incident should stay open as it was: %+v", states)
+	}
+}

@@ -457,11 +457,13 @@ func (m *Monitor) evalResourceRules(ctx context.Context, snap map[string]Contain
 				// threshold. A poll without a reading breaks that run, so a new
 				// incident needs the full duration again — otherwise two good
 				// samples either side of a gap of failed ones would count the
-				// gap as "over" (#389). Not for an incident already open,
-				// though: restarting its clock would make the next good poll
-				// miss the dwell, lose the win and resolve it — the very flap
-				// this is meant to stop.
-				if _, open := prev[ck]; !open {
+				// gap as "over" (#389). Not for the rule whose incident is
+				// already open, though: restarting its clock would make the
+				// next good poll miss the dwell, lose the win and resolve it —
+				// the very flap this is meant to stop. Any OTHER rule on the
+				// same condition (a critical one over an open warning) still
+				// restarts, or the gap would count towards its escalation.
+				if st, open := prev[ck]; !open || st.RuleID != r.ID {
 					m.overSince.Delete(key)
 				}
 				continue
