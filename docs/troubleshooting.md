@@ -46,8 +46,8 @@ bindings** shows which running containers already hold the port.
 **Every action on a host fails with "this host is quarantined".** The host was a
 second local host in an older version and could not be converted safely, for
 example because it took its TLS certificates from the environment. Docker
-Commander won't connect to it. The message says what is missing; delete the host
-and add it again (see [Hosts](hosts.md)).
+Commander won't connect to it. The message says what is missing; edit the
+host's connection settings, or delete it (see [Hosts](hosts.md)).
 
 ## The checks
 

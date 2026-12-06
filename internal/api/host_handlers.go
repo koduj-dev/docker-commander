@@ -117,8 +117,10 @@ func (s *Server) callerIsAdmin(r *http.Request) bool {
 	return err == nil && u.IsAdmin()
 }
 
-// handleUpdateHost updates a host's per-host alert email override and/or its
-// disabled flag (fields are optional — only those present are changed).
+// handleUpdateHost updates a host's per-host alert email override, its
+// disabled flag and/or, for a tcp host, its connection settings (address and
+// TLS CA, certificate and key). Fields are optional — only those present are
+// changed. Connection settings are validated before anything is written.
 func (s *Server) handleUpdateHost(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.scopedHostID(w, r, true)
 	if !ok {
@@ -127,10 +129,52 @@ func (s *Server) handleUpdateHost(w http.ResponseWriter, r *http.Request) {
 	var b struct {
 		AlertEmail *string `json:"alertEmail"`
 		Disabled   *bool   `json:"disabled"`
+		Address    *string `json:"address"`
+		TLSCA      *string `json:"tlsCa"`
+		TLSCert    *string `json:"tlsCert"`
+		TLSKey     *string `json:"tlsKey"`
 	}
 	if err := decodeJSON(r, &b); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid body")
 		return
+	}
+	if b.Address != nil || b.TLSCA != nil || b.TLSCert != nil || b.TLSKey != nil {
+		// Repointing a host is as wide as adding one: everyone who uses the
+		// host — other users' deploys included — follows the new address. So
+		// it needs what POST /hosts needs, write on every host.
+		if err := s.requireWriteOnEveryHost(r, "hosts"); err != nil {
+			writeErr(w, http.StatusForbidden, err.Error())
+			return
+		}
+		h, err := s.store.HostByID(r.Context(), id)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "host not found")
+			return
+		}
+		if h.Kind != "tcp" {
+			// An ssh host's pinned key belongs to its address, and the local
+			// host never uses a stored address.
+			writeErr(w, http.StatusBadRequest, "only a tcp host's connection settings can be edited; delete and add an ssh host again")
+			return
+		}
+		addr, ca, cert, key := h.Address, h.TLSCA, h.TLSCert, h.TLSKey
+		for _, f := range []struct{ in, out *string }{{b.Address, &addr}, {b.TLSCA, &ca}, {b.TLSCert, &cert}, {b.TLSKey, &key}} {
+			if f.in != nil {
+				*f.out = *f.in
+			}
+		}
+		if addr == "" {
+			writeErr(w, http.StatusBadRequest, "address is required for tcp hosts")
+			return
+		}
+		// Clears the quarantine too: these are the settings it was waiting for.
+		if err := s.store.UpdateHostConnection(r.Context(), id, addr, ca, cert, key); err != nil {
+			writeErr(w, http.StatusInternalServerError, "could not update host")
+			return
+		}
+		// A cached client still points at the old address or certificates.
+		s.docker.Disconnect(id)
+		s.auditOn(r, id, "host.connection", chi.URLParam(r, "id"), addr)
 	}
 	if b.AlertEmail != nil {
 		if err := s.store.SetHostAlertEmail(r.Context(), id, *b.AlertEmail); err != nil {

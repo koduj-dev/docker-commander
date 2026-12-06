@@ -168,6 +168,24 @@ func TestMigrateStrayLocalHosts_EnvTLSDisablesTCP(t *testing.T) {
 	if h, _ := s.HostByID(ctx, tlsRow); h.Quarantine == "" {
 		t.Error("SECURITY: enabling the host lifted its quarantine")
 	}
+	// Nor does a change that leaves the connection as it was.
+	if err := s.SetHostAlertEmail(ctx, tlsRow, "ops@example.test"); err != nil {
+		t.Fatal(err)
+	}
+	if h, _ := s.HostByID(ctx, tlsRow); h.Quarantine == "" {
+		t.Error("SECURITY: editing the alert email lifted the quarantine")
+	}
+	// New connection settings do, in the same update.
+	if err := s.UpdateHostConnection(ctx, tlsRow, "tcp://10.0.0.5:2376", "CA", "CERT", "KEY"); err != nil {
+		t.Fatal(err)
+	}
+	h, _ = s.HostByID(ctx, tlsRow)
+	if h.Quarantine != "" || h.TLSCA != "CA" || h.TLSKey != "KEY" {
+		t.Errorf("connection edit = %+v; want quarantine lifted and settings stored", h)
+	}
+	if err := s.UpdateHostConnection(ctx, 999999, "tcp://x:1", "", "", ""); err != ErrNotFound {
+		t.Errorf("edit of a missing host = %v, want ErrNotFound", err)
+	}
 	if !strings.Contains(strings.Join(msgs, "\n"), "certificate") {
 		t.Errorf("the log should ask for the certificates, got %q", msgs)
 	}

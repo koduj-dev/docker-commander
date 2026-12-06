@@ -44,18 +44,28 @@ the host it really was:
 - an address `unix:///path/to.sock` or `tcp://host:port` → a **TCP** host with
   the same address, which reaches the same daemon as before;
 - any other address (for example `ssh://…`) → a TCP host that is
-  **quarantined**: delete it and add the daemon again with the right type;
+  **quarantined**: edit its address, or delete it and add the daemon again
+  with the right type;
 - a `tcp://` address while `DOCKER_TLS_VERIFY` or `DOCKER_CERT_PATH` is set for
   Docker Commander → a TCP host that is **quarantined**. The old local host took
   its TLS certificates from those variables; a TCP host uses only the
   certificates stored with it, so converted as is it would connect without TLS.
-  Delete it and add it again with its CA, certificate and key.
+  Edit its connection settings to add its CA, certificate and key, or delete
+  it.
 
 A quarantined host is also disabled, but quarantine goes further: Docker
 Commander makes **no connection to it at all**, for the dashboard, deploys or
-anything else, and every attempt fails with the reason. Enabling it does not
-lift the quarantine; only deleting it does. The host list in the API carries
-the reason as `quarantine`.
+anything else, and every attempt fails with the reason. Enabling it, or
+changing only its name or alert email, does not lift the quarantine. Editing
+its connection settings does: `PATCH /api/hosts/{id}` with `address`, `tlsCa`,
+`tlsCert` and/or `tlsKey` (fields left out keep their value). The host keeps
+its id, so its projects stay attached. Deleting it works too. The host list in
+the API carries the reason as `quarantine`.
+
+Editing a host's connection settings is possible for TCP hosts only (an SSH
+host's trusted key belongs to its address) and needs write access to Hosts on
+every host, like adding a host: everyone who uses the host follows the new
+address.
 
 Each conversion is written to the log (`hosts: host N (…) was a local host…`).
 A converted host is no longer the shared local host, so users whose role is

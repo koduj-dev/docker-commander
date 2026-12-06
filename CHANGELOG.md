@@ -25,8 +25,10 @@ All notable changes to Docker Commander are documented here. The format follows
   is converted at startup into a TCP host with that address, so it keeps
   reaching the same daemon; one with any other address, or a `tcp://` one
   while Docker TLS settings are in the environment, is converted and
-  quarantined: Docker Commander makes no connection to it until it is deleted
-  and added again.
+  quarantined: Docker Commander makes no connection to it until its
+  connection settings are edited (a TCP host's address and TLS settings can
+  now be changed in place, with write access to Hosts on every host) or it is
+  deleted.
   Maintenance windows that cover the local host are listed in the log for
   review, and an address stored on the local host itself is reported by the
   diagnostics. Disabling or deleting the local host, which every user shares,

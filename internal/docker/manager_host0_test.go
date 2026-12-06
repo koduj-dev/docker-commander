@@ -93,6 +93,14 @@ func TestPentestQuarantinedHostIsNeverDialled(t *testing.T) {
 		t.Errorf("sshClientFor on a quarantined host: err = %v, want ErrHostQuarantined", err)
 	}
 
+	// New connection settings lift the quarantine, and the host dials again.
+	if err := m.store.UpdateHostConnection(t.Context(), id, "tcp://10.255.255.1:2375", "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Client(t.Context(), id); err != nil || built != 1 {
+		t.Errorf("after a connection edit: err = %v, clients built = %d; want a client", err, built)
+	}
+
 	// Disabled without a quarantine keeps its narrower meaning: the host is
 	// still reachable for direct operations.
 	m2, id2 := managerFixture(t, "tcp://10.255.255.2:2375")

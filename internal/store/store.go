@@ -691,7 +691,8 @@ CREATE TABLE IF NOT EXISTS project_image_update_state (
 		// Why a host must not be dialled at all, set by MigrateStrayLocalHosts
 		// for a converted row whose connection settings did not survive. Unlike
 		// disabled (the monitor skips the host, everything else still reaches
-		// it), a quarantined host is refused everywhere until deleted.
+		// it), a quarantined host is refused everywhere until its connection
+		// settings are edited (UpdateHostConnection) or it is deleted.
 		`ALTER TABLE hosts ADD COLUMN quarantine TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE projects ADD COLUMN host_id INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE projects ADD COLUMN allow_remote_host_paths INTEGER NOT NULL DEFAULT 0`,
