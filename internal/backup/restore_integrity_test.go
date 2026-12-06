@@ -350,3 +350,30 @@ func contains(list []string, s string) bool {
 	}
 	return false
 }
+
+// Create never writes the database's -wal/-shm/-journal. One in an archive
+// would be swapped in unchecked and replayed by SQLite on the next open.
+func TestRestoreRefusesDatabaseSidecars(t *testing.T) {
+	realDBCheck(t)
+	good := filepath.Join(t.TempDir(), "good.db")
+	sqliteFile(t, good, "RESTORED")
+	raw, err := os.ReadFile(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, suf := range sqliteSidecars {
+		t.Run(suf, func(t *testing.T) {
+			archive := filepath.Join(t.TempDir(), "side.dcbak")
+			writeOrderedArchive(t, archive, []archiveEntry{
+				{name: dbFileName, content: string(raw)},
+				{name: dbFileName + suf, content: "replayed over the restored database"},
+			})
+			dataDir := liveInstall(t)
+			err := Restore(archive, dataDir, "", true)
+			if err == nil || !strings.Contains(err.Error(), dbFileName+suf) {
+				t.Fatalf("want an archive carrying %s refused, got %v", suf, err)
+			}
+			assertUntouched(t, dataDir)
+		})
+	}
+}

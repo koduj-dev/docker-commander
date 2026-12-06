@@ -434,6 +434,16 @@ func checkStagedDB(staging string) error {
 	if err := validateDB(p); err != nil {
 		return fmt.Errorf("backup: the database in the archive is unreadable — nothing was changed: %w", err)
 	}
+	// A backup never carries them (Create writes one VACUUM INTO copy). One in
+	// the archive would go in unchecked — the check above opens the database
+	// immutable, past any -wal — and SQLite would replay it on the next open.
+	for _, suf := range sqliteSidecars {
+		if _, err := os.Lstat(p + suf); err == nil {
+			return fmt.Errorf("backup: the archive carries %s, which no backup contains — nothing was changed", dbFileName+suf)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
 	return nil
 }
 

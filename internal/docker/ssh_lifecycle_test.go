@@ -532,7 +532,15 @@ func TestHealthEvictionDoesNotInvalidateAnInFlightDial(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { _, err := m.sshClientFor(id, h); done <- err }()
 	<-dialing
-	m.evict(id) // what Ping does on failure
+	// What a failed Ping does: drop the client it pinged.
+	pinged, err := client.New(client.WithHost("tcp://127.0.0.1:1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	m.clients[id] = pinged
+	m.mu.Unlock()
+	m.evictClient(id, pinged)
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatal(err)
