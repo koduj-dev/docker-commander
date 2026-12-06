@@ -124,9 +124,11 @@ All notable changes to Docker Commander are documented here. The format follows
   and the image's `latest` tag.** The APT publish used whatever release was
   marked latest instead of the tag that triggered it, the Homebrew formula was
   rewritten for every tag, and `latest` on ghcr.io moved to any stable tag, so
-  tagging a patch for an older line would have downgraded installs. All three
-  now follow the newest `vX.Y.Z`, even when releases land close together; a
-  manual APT run for a specific tag still goes ahead (#396).
+  tagging a patch for an older line would have downgraded installs. All three,
+  and the `X.Y` image tags, now follow the newest `vX.Y.Z`, even when releases
+  land close together. They are published by a new **Publish** workflow that
+  runs after every release; a manual run can still put a specific tag into
+  APT (#396).
 
 ## [1.7.4] — 2026-11-16
 

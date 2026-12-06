@@ -1,34 +1,48 @@
 #!/usr/bin/env bash
-# newest-release.sh [TAG] — print the highest stable vX.Y.Z among the repo's
-# published releases, with TAG counted as one of them when given.
+# newest-release.sh          — print the highest stable vX.Y.Z release.
+# newest-release.sh --lines  — print "X.Y vX.Y.Z" for the newest release of
+#                              every X.Y line, oldest line first.
 #
-# The Homebrew formula, the APT archive and the image's `latest` carry one
-# version each, so they publish the newest release, never simply the tag whose
-# run is executing (#396):
+# The Homebrew formula, the APT archive and the image tags `latest` and `X.Y`
+# each carry one version. The publish jobs (publish.yml) set them to the newest
+# release, never to the tag whose run is executing (#396):
 #   - A backport tagged after a newer line (v1.6.7 after v1.7.4) must not
 #     replace it.
-#   - A GitHub concurrency group keeps only ONE pending run: a later run
-#     replaces the waiting one. If a backport's run replaced the newest
-#     version's waiting run, a job that published only its own tag would leave
-#     the newest version unpublished. Every run publishing the newest release
-#     makes the last run standing publish the right one.
+#   - A GitHub concurrency group keeps only ONE waiting run: a later run
+#     replaces the waiting one. A job that published only its own tag would
+#     lose the dropped run's version. A job that brings everything to the
+#     newest release makes the last run standing publish the right one.
 #
-# TAG covers a release that doesn't exist yet (the image job runs before the
-# release is created). Drafts are not published, so they're skipped; pre-release
-# and malformed tags are ignored. Exits 1 when there is no stable release.
+# Drafts have no published assets yet and are skipped; pre-release and
+# malformed tags are ignored. Exits 1 when there is no stable release.
 #
 # Needs gh with GH_TOKEN and GITHUB_REPOSITORY.
 set -euo pipefail
 
-stable='^v[0-9]+\.[0-9]+\.[0-9]+$'
-tags=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --limit 200 \
+mode=newest
+case "${1:-}" in
+  "") ;;
+  --lines) mode=lines ;;
+  *) echo "usage: $0 [--lines]" >&2; exit 2 ;;
+esac
+
+# A separate assignment, not inside a pipeline or $(...) in a test, so a gh
+# failure (rate limit, auth) aborts here instead of reading as "no releases".
+list=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --limit 200 \
   --json tagName -q '.[].tagName')
-if [ -n "${1:-}" ]; then
-  tags=$(printf '%s\n%s\n' "$tags" "$1")
-fi
-newest=$(printf '%s\n' "$tags" | { grep -E "$stable" || true; } | sort -V | tail -n1)
-if [ -z "$newest" ]; then
+stable=$(printf '%s\n' "$list" | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V)
+if [ -z "$stable" ]; then
   echo "newest-release: no stable vX.Y.Z release found" >&2
   exit 1
 fi
-echo "$newest"
+
+if [ "$mode" = newest ]; then
+  printf '%s\n' "$stable" | tail -n1
+  exit 0
+fi
+# Sorted ascending, so the last tag seen for a line is its newest.
+printf '%s\n' "$stable" | awk '{
+  line = substr($0, 2); sub(/\.[0-9]+$/, "", line)
+  if (!(line in newest)) order[n++] = line
+  newest[line] = $0
+} END { for (i = 0; i < n; i++) print order[i], newest[order[i]] }'

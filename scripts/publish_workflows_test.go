@@ -2,6 +2,8 @@ package scripts
 
 import (
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -51,9 +53,50 @@ func block(t *testing.T, file string, path ...string) string {
 	return strings.Join(lines[top:end], "\n")
 }
 
+// runScript returns the shell script of a step's `run: |` inside blk, dedented.
+func runScript(t *testing.T, blk string) string {
+	t.Helper()
+	lines := strings.Split(blk, "\n")
+	for i, l := range lines {
+		if strings.TrimSpace(l) != "run: |" {
+			continue
+		}
+		var body []string
+		base := -1
+		for _, b := range lines[i+1:] {
+			if strings.TrimSpace(b) == "" {
+				body = append(body, "")
+				continue
+			}
+			ind := len(b) - len(strings.TrimLeft(b, " "))
+			if base < 0 {
+				base = ind
+			}
+			if ind < base {
+				break
+			}
+			body = append(body, b[base:])
+		}
+		return strings.Join(body, "\n")
+	}
+	t.Fatal("no `run: |` step in block")
+	return ""
+}
+
+// hasLine reports whether blk has a line that is exactly want, indentation
+// aside — so "group: image-tags" doesn't match "group: image-tags-${{ … }}".
+func hasLine(blk, want string) bool {
+	for _, l := range strings.Split(blk, "\n") {
+		if strings.TrimSpace(l) == want {
+			return true
+		}
+	}
+	return false
+}
+
 const (
 	releaseWF = "../.github/workflows/release.yml"
-	aptWF     = "../.github/workflows/apt-publish.yml"
+	publishWF = "../.github/workflows/publish.yml"
 )
 
 // GitHub keeps ONE waiting run per concurrency group and cancels the older one.
@@ -61,7 +104,7 @@ const (
 // land close together, so the Release workflow's group is per tag.
 func TestReleaseConcurrencyIsPerTag(t *testing.T) {
 	c := block(t, releaseWF, "concurrency")
-	if !strings.Contains(c, "github.ref_name") {
+	if !hasLine(c, "group: release-${{ github.ref_name }}") {
 		t.Fatalf("release.yml concurrency must be per tag:\n%s", c)
 	}
 	if !strings.Contains(c, "cancel-in-progress: false") {
@@ -69,49 +112,168 @@ func TestReleaseConcurrencyIsPerTag(t *testing.T) {
 	}
 }
 
-// The single-writer publishers serialize, and each publishes the newest release
-// rather than its own tag, so the run left standing in a queue of one publishes
-// the right version and a backport never replaces the newer line (#396).
-func TestPublishersPublishTheNewestRelease(t *testing.T) {
-	hb := block(t, releaseWF, "jobs", "homebrew")
-	if !strings.Contains(block(t, releaseWF, "jobs", "homebrew", "concurrency"), "group: homebrew-tap") {
-		t.Error("the homebrew job must serialize tap pushes in its own concurrency group")
+// release.yml runs from the tagged commit and side by side with other tags, so
+// it must not write single-version state: no tap push, no latest or X.Y tag.
+func TestReleaseWorkflowPublishesOnlyItsOwnVersion(t *testing.T) {
+	b, err := os.ReadFile(releaseWF)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(hb, `VERSION="$(./scripts/newest-release.sh)"`) {
-		t.Error("the homebrew job must publish the newest release")
+	if strings.Contains(string(b), "homebrew-tap") || strings.Contains(string(b), "HOMEBREW_TAP_TOKEN") {
+		t.Error("release.yml must leave the Homebrew tap to publish.yml")
 	}
-	if strings.Contains(hb, "VERSION: ${{ github.ref_name }}") {
-		t.Error("the homebrew job must not publish this run's own tag")
+	meta := block(t, releaseWF, "jobs", "image")
+	if !strings.Contains(meta, "latest=false") {
+		t.Error("the image job must not set latest (metadata-action's latest=auto moves it to any stable tag)")
 	}
-
-	apt := block(t, aptWF, "jobs", "apt")
-	if !strings.Contains(apt, `TAG="$(./scripts/newest-release.sh)"`) {
-		t.Error("an automatic APT run must publish the newest release")
-	}
-	if !strings.Contains(block(t, aptWF, "concurrency"), "group: apt-publish") {
-		t.Error("APT publishes must serialize")
+	if strings.Contains(meta, "{{major}}.{{minor}}") {
+		t.Error("the image job must not push the X.Y tag")
 	}
 }
 
-// `latest` on the image follows the newest release; latest=auto would move it
-// to a backport's tag.
-func TestImageLatestFollowsTheNewestRelease(t *testing.T) {
-	img := block(t, releaseWF, "jobs", "image")
-	if !strings.Contains(img, `./scripts/newest-release.sh "$GITHUB_REF_NAME"`) {
-		t.Error("the image job must compute whether this tag is the newest release")
+// publish.yml runs from main for every tag (workflow_run), each job serialized
+// in its own group, and with no success gate: a gated-off run would still take
+// the group's waiting slot and drop the run that should publish.
+func TestPublishWorkflowShape(t *testing.T) {
+	on := block(t, publishWF, "on")
+	if !strings.Contains(on, `workflows: ["Release"]`) {
+		t.Error("publish.yml must run after every Release run")
 	}
-	if !strings.Contains(img, "latest=${{ steps.newest.outputs.latest }}") {
-		t.Error("the image's latest flavor must come from the newest-release check, not latest=auto")
+	for job, group := range map[string]string{
+		"apt":        "group: apt-${{ inputs.tag || 'newest' }}",
+		"homebrew":   "group: homebrew-tap",
+		"image-tags": "group: image-tags",
+	} {
+		if !hasLine(block(t, publishWF, "jobs", job, "concurrency"), group) {
+			t.Errorf("job %s: want concurrency %q", job, group)
+		}
+	}
+	b, _ := os.ReadFile(publishWF)
+	if strings.Contains(string(b), "conclusion") {
+		t.Error("publish.yml must not gate on the Release run's conclusion")
+	}
+	if strings.Contains(block(t, publishWF, "jobs", "homebrew"), "github.ref_name") {
+		t.Error("the homebrew job must publish the newest release, not a run's tag")
+	}
+	if !strings.Contains(runScript(t, block(t, publishWF, "jobs", "homebrew")), `VERSION="$(./scripts/newest-release.sh)"`) {
+		t.Error("the homebrew job must publish the newest release")
+	}
+	if !strings.Contains(runScript(t, block(t, publishWF, "jobs", "apt")), `TAG="$(./scripts/newest-release.sh)"`) {
+		t.Error("an automatic APT run must publish the newest release")
+	}
+}
+
+// fakeRegistry installs a docker whose `buildx imagetools` reads and writes tag
+// → digest files under the returned dir.
+func fakeRegistry(t *testing.T, bin string, tags map[string]string) string {
+	t.Helper()
+	reg := t.TempDir()
+	for tag, d := range tags {
+		if err := os.WriteFile(filepath.Join(reg, tag), []byte(d), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := `#!/bin/sh
+reg='` + reg + `'
+[ "$1 $2" = "buildx imagetools" ] || { echo "fake docker: $*" >&2; exit 1; }
+case "$3" in
+  inspect)
+    ref=$6; tag=${ref##*:}
+    [ "$4 $5" = "--format {{json .Manifest}}" ] || { echo "fake docker: format $4 $5" >&2; exit 1; }
+    [ -f "$reg/$tag" ] || { echo "ERROR: $ref: not found" >&2; exit 1; }
+    printf '{"mediaType":"application/vnd.oci.image.index.v1+json","digest":"%s"}\n' "$(cat "$reg/$tag")" ;;
+  create)
+    [ "$4" = "-t" ] || exit 1
+    tag=${5##*:}; digest=${6##*@}
+    grep -qx "$digest" "$reg"/* || { echo "fake docker: no source $6" >&2; exit 1; }
+    printf '%s' "$digest" > "$reg/$tag"
+    echo "$tag" >> "$reg/.created" ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return reg
+}
+
+// The image-tags step itself, run against a fake gh and registry: latest and
+// each X.Y end on the newest release, whatever ran last, and a version whose
+// image isn't pushed yet leaves its alias alone instead of failing.
+func TestImageTagsStepMovesAliasesToTheNewest(t *testing.T) {
+	step := runScript(t, block(t, publishWF, "jobs", "image-tags"))
+	bin := fakeGH(t, "v1.6.10\nv1.7.8\nv1.7.9\nv1.8.0\n", false)
+	reg := fakeRegistry(t, bin, map[string]string{
+		"1.6.10": "sha256:a610",
+		"1.7.8":  "sha256:a178",
+		"1.7.9":  "sha256:a179",
+		// 1.8.0 released, image still pushing.
+		"latest": "sha256:a610", // a backport's old release.yml moved it
+		"1.7":    "sha256:a178",
+		"1.6":    "sha256:a610",
+	})
+	cmd := exec.Command("bash", "-c", step)
+	cmd.Dir = ".."
+	cmd.Env = scriptEnv(bin)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("image-tags step: %v\n%s", err, out)
+	}
+	want := map[string]string{"1.7": "sha256:a179", "1.6": "sha256:a610", "latest": "sha256:a610"}
+	for tag, d := range want {
+		got, _ := os.ReadFile(filepath.Join(reg, tag))
+		if string(got) != d {
+			t.Errorf("%s -> %s, want %s\n%s", tag, got, d, out)
+		}
+	}
+	if !strings.Contains(string(out), "::warning::no image") {
+		t.Errorf("a missing newest image must warn:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(reg, "1.8")); err == nil {
+		t.Error("1.8 must not be created before its image exists")
+	}
+	created, _ := os.ReadFile(filepath.Join(reg, ".created"))
+	if strings.TrimSpace(string(created)) != "1.7" {
+		t.Errorf("retagged %q, want only 1.7 (1.6 was already right)", created)
+	}
+
+	// Once 1.8.0's image exists, a later run puts latest and 1.8 on it.
+	if err := os.WriteFile(filepath.Join(reg, "1.8.0"), []byte("sha256:a180"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd = exec.Command("bash", "-c", step)
+	cmd.Dir = ".."
+	cmd.Env = scriptEnv(bin)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("second run: %v\n%s", err, out)
+	}
+	for tag, d := range map[string]string{"latest": "sha256:a180", "1.8": "sha256:a180"} {
+		got, _ := os.ReadFile(filepath.Join(reg, tag))
+		if string(got) != d {
+			t.Errorf("after the image appeared: %s -> %s, want %s", tag, got, d)
+		}
+	}
+}
+
+// A gh failure must fail the step, not leave the aliases silently stale.
+func TestImageTagsStepFailsWhenGHFails(t *testing.T) {
+	step := runScript(t, block(t, publishWF, "jobs", "image-tags"))
+	bin := fakeGH(t, "v1.7.9\n", true)
+	fakeRegistry(t, bin, map[string]string{"1.7.9": "sha256:a179"})
+	cmd := exec.Command("bash", "-c", step)
+	cmd.Dir = ".."
+	cmd.Env = scriptEnv(bin)
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("image-tags step succeeded although gh failed:\n%s", out)
 	}
 }
 
 // The helper itself: a path that isn't there must not pass vacuously.
 func TestBlockFindsNestedKeysOnly(t *testing.T) {
-	if !strings.Contains(block(t, releaseWF, "jobs", "homebrew", "needs"), "release") {
-		t.Fatal("block did not find jobs.homebrew.needs")
+	if !strings.Contains(block(t, publishWF, "jobs", "homebrew", "concurrency"), "homebrew-tap") {
+		t.Fatal("block did not find jobs.homebrew.concurrency")
 	}
-	img := block(t, releaseWF, "jobs", "image")
-	if strings.Contains(img, "homebrew-tap") {
-		t.Fatal("block(jobs.image) leaked into the next job")
+	if strings.Contains(block(t, publishWF, "jobs", "apt"), "homebrew-tap") {
+		t.Fatal("block(jobs.apt) leaked into the next job")
 	}
 }
