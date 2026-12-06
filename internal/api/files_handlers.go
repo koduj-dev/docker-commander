@@ -8,6 +8,8 @@ import (
 	"path"
 
 	"github.com/go-chi/chi/v5"
+
+	"github.com/koduj-dev/docker-commander/internal/docker"
 )
 
 func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
@@ -146,9 +148,11 @@ func (s *Server) handleExtractFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "path and name are required")
 		return
 	}
-	// Bound the streamed tar/tar.gz body, like the upload endpoints' 4 GiB guard.
-	body := http.MaxBytesReader(w, streamingBody(w, r), 1<<32)
+	body := http.MaxBytesReader(w, streamingBody(w, r), docker.MaxArchiveUploadBytes)
 	if err := s.docker.UploadExtract(r.Context(), hostID, id, destDir, name, body); err != nil {
+		if extractTooLarge(w, err) {
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
@@ -182,4 +186,21 @@ func normPath(p string) string {
 		return "/"
 	}
 	return path.Clean("/" + p)
+}
+
+// extractTooLarge answers an Extract upload over the archive limit with a 413
+// that names the limit. Over HTTP the request body limit (the same
+// docker.MaxArchiveUploadBytes) is what trips, for every format (zip, tar and
+// tar.gz are covered on the container route in extract_limit_test.go; the
+// volume route wraps its body the same way): before, that
+// surfaced as "http: request body too large" inside a 200, and the zip
+// spool's own clearer error could never be reached (#390). The spool's check
+// still guards callers that don't bound the body.
+func extractTooLarge(w http.ResponseWriter, err error) bool {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeErr(w, http.StatusRequestEntityTooLarge, docker.ArchiveTooLargeMessage())
+		return true
+	}
+	return false
 }

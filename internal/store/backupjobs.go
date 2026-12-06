@@ -122,7 +122,11 @@ func (s *Store) UpdateBackupJob(ctx context.Context, id int64, j *BackupJob, env
 	case clearEnv:
 		enc = ""
 	case len(env) == 0:
-		if err := s.db.QueryRowContext(ctx, `SELECT env_enc FROM backup_jobs WHERE id = ?`, id).Scan(&enc); err != nil {
+		err := s.db.QueryRowContext(ctx, `SELECT env_enc FROM backup_jobs WHERE id = ?`, id).Scan(&enc)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
 			return err
 		}
 	default:
@@ -132,14 +136,22 @@ func (s *Store) UpdateBackupJob(ctx context.Context, id int64, j *BackupJob, env
 			return err
 		}
 	}
-	_, err := s.db.ExecContext(ctx, `
+	res, err := s.db.ExecContext(ctx, `
 		UPDATE backup_jobs
 		SET name = ?, scope = ?, volume_name = ?, project_id = ?, host_id = ?, image = ?, command = ?,
 		    env_enc = ?, interval_minutes = ?, updated_at = ?
 		WHERE id = ?`,
 		j.Name, j.Scope, j.VolumeName, j.ProjectID, j.HostID, j.Image, j.Command, enc,
 		j.IntervalMinutes, time.Now().UTC().Format(time.RFC3339), id)
-	return err
+	if err != nil {
+		return err
+	}
+	// Every path must say "not found" for a missing job: with a new env the
+	// UPDATE used to match nothing and report success (#399).
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // SetBackupJobEnabled toggles a backup job on or off.

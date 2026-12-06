@@ -55,6 +55,57 @@ All notable changes to Docker Commander are documented here. The format follows
 
 ### Fixed
 
+- **`--restore --force` really restores.** After a crash the old database's
+  `-wal` file stays in the data dir, and SQLite replayed it over the restored
+  database, which then silently opened with the old data. Restore now unpacks
+  into a staging folder, moves the old database, its `-wal`/`-shm` files and the
+  project folders into `pre-restore-<time>-…/` (nothing is deleted) and only
+  then puts the restored copy in place. Project folders are replaced instead of
+  merged, so no file of an old project ends up in a restored one. A corrupt
+  archive or a failed step leaves the installation as it was, and restored
+  folders keep the mode (setgid/sticky included; a replaced symlink lends its
+  target's) and, when run as root, the owner of the ones they replace. A
+  `RESTORE-IN-PROGRESS` marker names the `pre-restore-…` folder during the swap;
+  if the restore is killed half way, the server refuses to start and says how to
+  finish or undo it (#385).
+- **A backup of a running install no longer fails on a file that changes
+  size** while it is read (a log a container writes into its project folder).
+  Such files are stored as they were when reading began and listed at the end
+  of the backup (#395).
+- **A stalled SSH host no longer freezes the whole UI.** The port prober,
+  diagnostics and stack file access dialled SSH while holding a lock every
+  Docker call needs, and the SSH handshake itself had no time limit, so one host
+  that accepted the connection and then went quiet hung every page and the
+  alert monitor for all hosts. The dial now happens outside the lock and the
+  handshake is bounded (#386).
+- **SSH connections no longer leak.** Every time a remote host's client was
+  dropped (a slow health check, a host edit, shutdown) its SSH connection stayed
+  open, along with a remote sshd session. It is now closed once nothing has
+  used it for two minutes, so an operation still holding the old client keeps
+  working. A connection dialled while its host was being edited is no longer
+  kept. The ssh-agent connection is closed after each login,
+  and SSH diagnostics output can no longer be garbled by stdout and stderr
+  arriving at once (#387).
+- **Logs of containers with a TTY** (`tty: true` in compose, `docker run -t`)
+  work: the live view showed `unrecognized stream: 50`, the REST and MCP log
+  fetch returned nothing, and log alert rules never fired for them (#388).
+- **CPU and memory alert rules no longer flap on a missed stats sample.** When
+  a container's stats call failed or timed out (typically while it was pegged),
+  its CPU and memory read as 0: a `>` incident announced "back to normal" and
+  then fired again on the next poll, and a `<` rule fired outright. A missed
+  sample now counts as no reading, and a rule's duration counts only observed
+  readings: a gap restarts it, unless the incident is already open. A log rule that was switched off and on
+  quickly could also end up with two followers and alert twice per match (#389).
+- **Extracting a `.zip` no longer buffers it in the server's heap.** The upload
+  was read into the process memory (up to 512 MiB, about twice that at peak),
+  so a few concurrent extracts could take the server down, and a zip over
+  512 MiB was cut off and reported as "not a valid .zip archive" although the
+  documented limit is 4 GiB. It is now written to a temporary file in the
+  system temp directory, like other uploads (on a tmpfs `/tmp` that is still
+  RAM, but not the server's). An archive over the 4 GiB limit is refused with a
+  413 that says so instead of "request body too large" (#390).
+- Editing a backup job that no longer exists returns 404 instead of
+  reporting success (#399).
 - **A restored seed volume keeps its driver and labels.** When a failed deploy
   had removed a seeded volume, the restore recreated it as a plain local volume:
   an NFS or other driver volume came back on local disk, without its labels.

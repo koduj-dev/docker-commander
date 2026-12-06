@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -129,6 +130,10 @@ func (s *Server) handleUpdateBackupJob(w http.ResponseWriter, r *http.Request) {
 		HostID: b.HostID, Image: b.Image, Command: b.Command, IntervalMinutes: b.IntervalMinutes,
 	}
 	if err := s.store.UpdateBackupJob(r.Context(), id, job, b.Env, b.ClearEnv); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "backup job not found")
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, "could not update backup job")
 		return
 	}

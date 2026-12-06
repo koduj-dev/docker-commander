@@ -29,7 +29,7 @@ func TestSSHHostKeyEndToEnd(t *testing.T) {
 
 	// 2. With nothing pinned, connecting must report the host as untrusted —
 	//    and the typed error must survive ssh.Dial's opaque wrapping.
-	_, err = buildSSHClient(&store.Host{Kind: "ssh", Address: addr})
+	_, _, err = buildSSHClient(&store.Host{Kind: "ssh", Address: addr})
 	var unknown *HostKeyUnknownError
 	if !errors.As(err, &unknown) {
 		t.Fatalf("untrusted host: want HostKeyUnknownError, got %v", err)
@@ -41,7 +41,9 @@ func TestSSHHostKeyEndToEnd(t *testing.T) {
 	// 3. With the probed key pinned, the SSH handshake is trusted: buildSSHClient
 	//    returns a client with no host-key error (a later Docker call would fail
 	//    because this sshd has no daemon, but that is past key verification).
-	if _, err := buildSSHClient(&store.Host{Kind: "ssh", Address: addr, HostKey: keyLine}); err != nil {
+	if c, tun, err := buildSSHClient(&store.Host{Kind: "ssh", Address: addr, HostKey: keyLine}); err == nil {
+		closeClient(c, tun)
+	} else {
 		var hk *HostKeyMismatchError
 		var uk *HostKeyUnknownError
 		if errors.As(err, &hk) || errors.As(err, &uk) {
@@ -52,7 +54,7 @@ func TestSSHHostKeyEndToEnd(t *testing.T) {
 
 	// 4. A wrong pinned key is a hard mismatch (MITM protection).
 	bogus := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-	_, err = buildSSHClient(&store.Host{Kind: "ssh", Address: addr, HostKey: bogus})
+	_, _, err = buildSSHClient(&store.Host{Kind: "ssh", Address: addr, HostKey: bogus})
 	var mismatch *HostKeyMismatchError
 	if !errors.As(err, &mismatch) {
 		t.Fatalf("wrong pinned key: want HostKeyMismatchError, got %v", err)

@@ -2,6 +2,7 @@ package docker
 
 import (
 	"errors"
+	"io"
 	"strings"
 	"testing"
 
@@ -18,7 +19,7 @@ import (
 func TestPentestHost0_NeverResolvesToARemoteHost(t *testing.T) {
 	m, remoteID := managerFixture(t, "tcp://10.255.255.1:2375") // no local row
 	var built []int64
-	m.newClient = func(h *store.Host) (*client.Client, error) {
+	m.newClient = func(h *store.Host) (*client.Client, io.Closer, error) {
 		built = append(built, h.ID)
 		return buildClient(h)
 	}
@@ -48,7 +49,7 @@ func TestPentestHost0_NeverResolvesToARemoteHost(t *testing.T) {
 // Old databases may hold a local row with an address (GHSA-9cp3-6qrv-wpvq).
 func TestPentestLocalRowAddressIsIgnored(t *testing.T) {
 	t.Setenv("DOCKER_HOST", "")
-	c, err := buildClient(&store.Host{Kind: "local", Address: "tcp://10.255.255.9:2375"})
+	c, _, err := buildClient(&store.Host{Kind: "local", Address: "tcp://10.255.255.9:2375"})
 	if err != nil {
 		t.Fatal(err)
 	}

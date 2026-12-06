@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -18,9 +19,8 @@ import (
 	"github.com/moby/moby/client"
 )
 
-// maxExtractBytes caps the buffered .zip upload (it needs random access) and the
-// total uncompressed output of every branch, so a small archive can't expand into
-// an unbounded write (zip/gzip bomb).
+// maxExtractBytes caps the total uncompressed output of every branch, so a
+// small archive can't expand into an unbounded write (zip/gzip bomb).
 const maxExtractBytes = 512 << 20 // 512 MiB
 
 // errArchiveTooBig is what a caller sees when an upload expands past the cap.
@@ -238,71 +238,119 @@ func (m *Manager) UploadExtract(ctx context.Context, hostID int64, id, destDir, 
 		return copyToContainer(ctx, cli, id, destDir, cappedReader(gz))
 
 	case strings.HasSuffix(lower, ".zip"):
-		data, err := io.ReadAll(io.LimitReader(body, maxExtractBytes))
+		tr, err := zipToTar(body)
 		if err != nil {
 			return err
 		}
-		zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-		if err != nil {
-			return fmt.Errorf("not a valid .zip archive: %w", err)
-		}
-		// Convert the zip to a TAR stream on the fly and hand it to the daemon.
-		pr, pw := io.Pipe()
-		go func() {
-			tw := tar.NewWriter(pw)
-			var written int64
-			for _, f := range zr.File {
-				name, ok := archiveEntryName(f.Name)
-				if !ok {
-					continue // zip-slip / absolute path
-				}
-				fi := f.FileInfo()
-				// Only regular files and directories — skip symlinks, devices, etc.
-				if !fi.IsDir() && !fi.Mode().IsRegular() {
-					continue
-				}
-				if !fi.IsDir() {
-					// Reject before adding so a bogus declared size can't overflow
-					// int64 and bypass the cap (uint64 compare against the budget).
-					if f.UncompressedSize64 > uint64(maxExtractBytes-written) {
-						pw.CloseWithError(errors.New("archive expands beyond the size limit (possible zip bomb)"))
-						return
-					}
-				}
-				hdr, err := tar.FileInfoHeader(fi, "")
-				if err != nil {
-					pw.CloseWithError(err)
-					return
-				}
-				hdr.Name = name // cleaned relative path
-				if err := tw.WriteHeader(hdr); err != nil {
-					pw.CloseWithError(err)
-					return
-				}
-				if !fi.IsDir() {
-					rc, err := f.Open()
-					if err != nil {
-						pw.CloseWithError(err)
-						return
-					}
-					// Bound the copy by the declared size (the tar header) and by
-					// the *actual* bytes written — never an unbounded io.Copy.
-					n, err := io.Copy(tw, io.LimitReader(rc, int64(f.UncompressedSize64)))
-					rc.Close()
-					if err != nil {
-						pw.CloseWithError(err)
-						return
-					}
-					written += n
-				}
-			}
-			pw.CloseWithError(tw.Close())
-		}()
-		return copyToContainer(ctx, cli, id, destDir, pr)
+		defer tr.Close()
+		return copyToContainer(ctx, cli, id, destDir, tr)
 
 	default:
 		return fmt.Errorf("unsupported archive (use .zip, .tar, .tar.gz or .tgz)")
 	}
+}
+
+// MaxArchiveUploadBytes caps the compressed archive uploaded for Extract
+// (docs/limits.md: 4 GiB). The HTTP handlers bound the body with it too; the
+// decompressed output stays capped at maxExtractBytes. A var so tests can
+// lower it.
+var MaxArchiveUploadBytes int64 = 4 << 30
+
+// ErrArchiveTooLarge is returned when an Extract upload is over
+// MaxArchiveUploadBytes.
+var ErrArchiveTooLarge = errors.New("archive is larger than the upload limit")
+
+// ArchiveTooLargeMessage is the operator-facing text for ErrArchiveTooLarge.
+func ArchiveTooLargeMessage() string {
+	if MaxArchiveUploadBytes >= 1<<20 {
+		return fmt.Sprintf("archive is larger than the %d MiB limit", MaxArchiveUploadBytes>>20)
+	}
+	return fmt.Sprintf("archive is larger than the %d KiB limit", MaxArchiveUploadBytes>>10)
+}
+
+// zipToTar converts an uploaded .zip into a TAR stream for CopyToContainer.
+//
+// A zip needs random access (its directory is at the end), so it has to be
+// stored first. It used to be read into memory — up to 512 MiB of heap per
+// upload, about twice that while the slice grew, so a few concurrent extracts
+// could OOM the server — and anything over 512 MiB was cut off and reported as
+// "not a valid .zip archive", although 4 GiB was the documented limit (#390).
+// It is now spooled to an unlinked temp file, like plain uploads.
+func zipToTar(body io.Reader) (io.ReadCloser, error) {
+	spool, err := os.CreateTemp("", "dc-extract-*.zip")
+	if err != nil {
+		return nil, err
+	}
+	// Unlinked at once: the descriptor keeps the data, and nothing is left
+	// behind if the process dies.
+	_ = os.Remove(spool.Name())
+	size, err := io.Copy(spool, io.LimitReader(body, MaxArchiveUploadBytes+1))
+	if err != nil {
+		spool.Close()
+		return nil, err
+	}
+	if size > MaxArchiveUploadBytes {
+		spool.Close()
+		return nil, fmt.Errorf("%w: %s", ErrArchiveTooLarge, ArchiveTooLargeMessage())
+	}
+	zr, err := zip.NewReader(spool, size)
+	if err != nil {
+		spool.Close()
+		return nil, fmt.Errorf("not a valid .zip archive: %w", err)
+	}
+	pr, pw := io.Pipe()
+	go func() {
+		defer spool.Close()
+		tw := tar.NewWriter(pw)
+		var written int64
+		for _, f := range zr.File {
+			name, ok := archiveEntryName(f.Name)
+			if !ok {
+				continue // zip-slip / absolute path
+			}
+			fi := f.FileInfo()
+			// Only regular files and directories — skip symlinks, devices, etc.
+			if !fi.IsDir() && !fi.Mode().IsRegular() {
+				continue
+			}
+			if !fi.IsDir() {
+				// Reject before adding so a bogus declared size can't overflow
+				// int64 and bypass the cap (uint64 compare against the budget).
+				if f.UncompressedSize64 > uint64(maxExtractBytes-written) {
+					pw.CloseWithError(errors.New("archive expands beyond the size limit (possible zip bomb)"))
+					return
+				}
+			}
+			hdr, err := tar.FileInfoHeader(fi, "")
+			if err != nil {
+				pw.CloseWithError(err)
+				return
+			}
+			hdr.Name = name // cleaned relative path
+			if err := tw.WriteHeader(hdr); err != nil {
+				pw.CloseWithError(err)
+				return
+			}
+			if !fi.IsDir() {
+				rc, err := f.Open()
+				if err != nil {
+					pw.CloseWithError(err)
+					return
+				}
+				// Bound the copy by the declared size (the tar header) and by
+				// the *actual* bytes written — never an unbounded io.Copy.
+				n, err := io.Copy(tw, io.LimitReader(rc, int64(f.UncompressedSize64)))
+				rc.Close()
+				if err != nil {
+					pw.CloseWithError(err)
+					return
+				}
+				written += n
+			}
+		}
+		pw.CloseWithError(tw.Close())
+	}()
+	return pr, nil
 }
 
 // DeletePath removes a path inside the container (rm -rf).

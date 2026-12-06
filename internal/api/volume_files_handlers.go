@@ -8,6 +8,8 @@ import (
 	"path"
 
 	"github.com/go-chi/chi/v5"
+
+	"github.com/koduj-dev/docker-commander/internal/docker"
 )
 
 // Volume file browser: a named volume has no path reachable through the Docker
@@ -138,9 +140,11 @@ func (s *Server) handleExtractVolumeFile(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, "path and name are required")
 		return
 	}
-	// Bound the streamed tar/tar.gz body, like the upload endpoints' 4 GiB guard.
-	body := http.MaxBytesReader(w, streamingBody(w, r), 1<<32)
+	body := http.MaxBytesReader(w, streamingBody(w, r), docker.MaxArchiveUploadBytes)
 	if err := s.docker.VolumeUploadExtract(r.Context(), hostID, name, destDir, fname, body); err != nil {
+		if extractTooLarge(w, err) {
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}

@@ -80,6 +80,7 @@ func busyContainer() ContainerStat {
 	return ContainerStat{
 		HostID: 0, HostName: "local", ID: "c1", Name: "cache-redis", State: "running",
 		CPUPercent: 40, CPUCores: 4, MemBytes: 3 << 30, MemLimit: 5 << 30, MemPercent: 60,
+		Sampled: true,
 	}
 }
 
@@ -321,7 +322,7 @@ func TestAlertQuietCyclesDoNotResetTheRepeatClock(t *testing.T) {
 // TestCPUTotalNormalisesByCoreCount: the reason a "> 80%" CPU rule fired forever
 // on multi-core hosts.
 func TestCPUTotalNormalisesByCoreCount(t *testing.T) {
-	cs := ContainerStat{CPUPercent: 324.5, CPUCores: 4}
+	cs := ContainerStat{CPUPercent: 324.5, CPUCores: 4, Sampled: true}
 
 	raw, ok := cs.metric("cpu")
 	if !ok || raw != 324.5 {
@@ -338,7 +339,7 @@ func TestCPUTotalNormalisesByCoreCount(t *testing.T) {
 	// The case from the report: app-php-fpm at 240.5% looked like a critical
 	// breach of a >80% rule, but on a 4-core host that is 60% of the machine.
 	// Under "cpu" it fires; under "cpu_total" it correctly does not.
-	php := ContainerStat{CPUPercent: 240.5, CPUCores: 4}
+	php := ContainerStat{CPUPercent: 240.5, CPUCores: 4, Sampled: true}
 	rawPHP, _ := php.metric("cpu")
 	totalPHP, _ := php.metric("cpu_total")
 	if !(rawPHP > 80) {
@@ -350,7 +351,7 @@ func TestCPUTotalNormalisesByCoreCount(t *testing.T) {
 
 	// Without a core count, normalising would be a guess; the metric is absent
 	// rather than silently wrong.
-	if _, ok := (ContainerStat{CPUPercent: 100}).metric("cpu_total"); ok {
+	if _, ok := (ContainerStat{CPUPercent: 100, Sampled: true}).metric("cpu_total"); ok {
 		t.Error("cpu_total must be unavailable when the core count is unknown")
 	}
 }

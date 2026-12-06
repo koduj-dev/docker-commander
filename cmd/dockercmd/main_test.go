@@ -16,10 +16,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
 
+	"github.com/koduj-dev/docker-commander/internal/backup"
 	"github.com/koduj-dev/docker-commander/internal/config"
 	"github.com/koduj-dev/docker-commander/internal/store"
 )
@@ -435,5 +437,42 @@ func TestUseLogFile(t *testing.T) {
 		t.Errorf("no -log-file: %v", err)
 	} else {
 		restore()
+	}
+}
+
+// A restore that crashed mid-swap leaves RESTORE-IN-PROGRESS behind; the
+// server must refuse to start on that data dir and say where the old
+// installation went, not open (and create) an empty database.
+func TestServerRefusesToStartAfterAnInterruptedRestore(t *testing.T) {
+	oldArgs, oldFS := os.Args, flag.CommandLine
+	defer func() { os.Args, flag.CommandLine = oldArgs, oldFS }()
+	flag.CommandLine = flag.NewFlagSet("dockercmd", flag.ContinueOnError)
+	os.Args = []string{"dockercmd"}
+	dir := t.TempDir()
+	t.Setenv("DC_DATA_DIR", dir)
+	cfgFile := filepath.Join(t.TempDir(), "empty.env") // not the user's real config
+	if err := os.WriteFile(cfgFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DC_CONFIG", cfgFile)
+	t.Setenv("DC_PORT", "0")
+	aside := filepath.Join(dir, "pre-restore-x")
+	if err := os.WriteFile(filepath.Join(dir, backup.RestoreMarker), []byte(aside+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	done := make(chan error, 1)
+	go func() { done <- runServer(ctx) }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), aside) {
+			t.Fatalf("want a refusal naming %s, got %v", aside, err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the server did not refuse to start")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "docker-commander.db")); err == nil {
+		t.Error("a database was created in the half-restored data dir")
 	}
 }
