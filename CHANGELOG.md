@@ -151,12 +151,16 @@ All notable changes to Docker Commander are documented here. The format follows
   the trusted key, like the rest of the app, and settings in the SSH client
   configuration can't accept another key or reuse an unverified connection
   (#397).
-- **A backport release no longer replaces the newest version in APT and
-  Homebrew.** The APT publish used whatever release was marked latest instead of
-  the tag that triggered it, and the Homebrew formula was rewritten for every
-  tag, so tagging a patch for an older line would have downgraded `brew`
-  installs. Both now publish only the newest `vX.Y.Z`; a manual APT run for a
-  specific tag still goes ahead (#396).
+- **A backport release no longer replaces the newest version in APT, Homebrew,
+  the image's `latest` tag or GitHub's "Latest" release.** The APT publish used
+  whatever release was marked latest instead of the tag that triggered it, the
+  Homebrew formula was rewritten for every tag, `latest` on ghcr.io moved to any
+  stable tag, and GitHub marked every new release "Latest", which the update
+  check reads, so tagging a patch for an older line would have downgraded
+  installs or hidden the newer version. All of them, and the `X.Y` image tags,
+  now follow the newest `vX.Y.Z`, even when releases land close together, and
+  `latest`/`X.Y` only ever point at an image the release has signed. A new
+  **Publish** workflow does this after every release (#396).
 
 ## [1.7.4] — 2026-11-16
 
