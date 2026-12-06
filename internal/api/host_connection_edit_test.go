@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -122,13 +123,23 @@ func TestUpdateHost_ConnectionEditLiftsQuarantine(t *testing.T) {
 		t.Fatalf("SECURITY: a refused key-only edit wrote something: %+v", h)
 	}
 
+	// Broken PEMs are an honest 400, not a lifted host that never connects.
+	if rec := patchHost(t, srv, id, admin, "admin", `{"tlsCa":"CA","tlsCert":"CERT","tlsKey":"KEY"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("unparseable PEMs → %d, want 400", rec.Code)
+	}
+	if host().Quarantine == "" {
+		t.Fatal("SECURITY: unparseable PEMs lifted the quarantine")
+	}
+
 	// The admin adds real TLS: lifted, address kept, and the audit entry says
 	// what changed without the values.
-	if rec := patchHost(t, srv, id, admin, "admin", `{"tlsCa":"CA","tlsCert":"CERT","tlsKey":"SECRETKEY"}`); rec.Code != http.StatusOK {
+	ca, cert, key := testTLS(t)
+	body, _ := json.Marshal(map[string]string{"tlsCa": ca, "tlsCert": cert, "tlsKey": key})
+	if rec := patchHost(t, srv, id, admin, "admin", string(body)); rec.Code != http.StatusOK {
 		t.Fatalf("TLS edit → %d (%s)", rec.Code, rec.Body.String())
 	}
 	h := host()
-	if h.Quarantine != "" || h.TLSCA != "CA" || h.TLSCert != "CERT" || h.TLSKey != "SECRETKEY" || h.Address != migratedAddr {
+	if h.Quarantine != "" || h.TLSCA != ca || h.TLSCert != cert || h.TLSKey != key || h.Address != migratedAddr {
 		t.Fatalf("TLS edit not applied (address kept, quarantine lifted): %+v", h)
 	}
 	detail := lastAuditDetail(t, st, "host.connection")
@@ -137,9 +148,9 @@ func TestUpdateHost_ConnectionEditLiftsQuarantine(t *testing.T) {
 			t.Errorf("audit detail %q lacks %q", detail, want)
 		}
 	}
-	for _, secret := range []string{"SECRETKEY", "CERT"} {
+	for _, secret := range []string{key, cert, "PRIVATE KEY", "CERTIFICATE"} {
 		if strings.Contains(detail, secret) {
-			t.Errorf("SECURITY: audit detail carries a TLS value (%q): %q", secret, detail)
+			t.Errorf("SECURITY: audit detail carries a TLS value: %q", detail)
 		}
 	}
 }
@@ -158,7 +169,11 @@ func TestUpdateHost_ConnectionEditRefusesInvalidSettings(t *testing.T) {
 		`{"address":"tcp://user:pass@10.0.0.6:2375"}`,
 		`{"address":"tcp://10.0.0.6:2375?tls=1"}`,
 		`{"address":"tcp://10.0.0.6:2375#x"}`,
+		`{"address":"tcp://10.0.0.6:2375?"}`,
+		`{"address":"TCP://10.0.0.6:2375"}`,
+		`{"address":"https://10.0.0.6:2376"}`,
 		`{"tlsCert":"CERT"}`,
+		`{"tlsCa":"not a certificate"}`,
 	} {
 		if rec := patchHost(t, srv, id, admin, "admin", body); rec.Code != http.StatusBadRequest {
 			t.Errorf("%s → %d, want 400", body, rec.Code)
@@ -292,7 +307,38 @@ func TestCreateHost_ValidatesTCPConnection(t *testing.T) {
 			t.Fatalf("a refused create left a row: %+v", h)
 		}
 	}
-	if code := create(`{"name":"good","kind":"tcp","address":"tcp://10.0.0.9:2376","tlsCa":"CA","tlsCert":"CERT","tlsKey":"KEY"}`); code != http.StatusOK {
-		t.Errorf("a valid tcp host → %d, want 200", code)
+	ca, cert, key := testTLS(t)
+	_, otherCert, _ := testTLS(t)
+	for name, b := range map[string]map[string]string{
+		"unparseable CA":       {"address": "tcp://10.0.0.9:2376", "tlsCa": "CA"},
+		"mismatched pair":      {"address": "tcp://10.0.0.9:2376", "tlsCert": otherCert, "tlsKey": key},
+		"socket with TLS":      {"address": "unix:///run/docker.sock", "tlsCa": ca},
+		"upper-case scheme":    {"address": "TCP://10.0.0.9:2376"},
+		"http(s) scheme":       {"address": "https://10.0.0.9:2376"},
+		"missing port":         {"address": "tcp://10.0.0.9"},
+		"bare query separator": {"address": "tcp://10.0.0.9:2375?"},
+	} {
+		b["name"], b["kind"] = "bad", "tcp"
+		body, _ := json.Marshal(b)
+		if code := create(string(body)); code != http.StatusBadRequest {
+			t.Errorf("%s → %d, want 400", name, code)
+		}
+	}
+	hosts, _ = st.ListHosts(context.Background())
+	for _, h := range hosts {
+		if h.Name == "bad" {
+			t.Fatalf("a refused create left a row: %+v", h)
+		}
+	}
+	for i, b := range []map[string]string{
+		{"address": "tcp://10.0.0.9:2376", "tlsCa": ca, "tlsCert": cert, "tlsKey": key},
+		{"address": "tcp://10.0.0.9:2375/prefix"}, // a path is the client's base path
+		{"address": "unix:///run/user/1000/docker.sock"},
+	} {
+		b["name"], b["kind"] = "good"+strconv.Itoa(i), "tcp"
+		body, _ := json.Marshal(b)
+		if code := create(string(body)); code != http.StatusOK {
+			t.Errorf("valid tcp host %v → %d, want 200", b["address"], code)
+		}
 	}
 }

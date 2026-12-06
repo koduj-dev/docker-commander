@@ -29,9 +29,16 @@ All notable changes to Docker Commander are documented here. The format follows
   doesn't watch it until an admin edits its connection settings so they fix
   the reason (a dialable address, or TLS of its own) or deletes it. A TCP
   host's address and TLS settings can now be changed in place through the API,
-  admin only and audited. A recovery bundle keeps the quarantine. Adding or
-  editing a TCP host refuses an address with a user, password, query or
-  fragment, and a client certificate without its key.
+  admin only and audited. A recovery bundle keeps the quarantine. With Docker
+  TLS settings in the environment, every extra local host that isn't a unix
+  socket is quarantined, whatever its address looks like. Adding or editing a
+  TCP host now checks its settings: the address must be `unix:///path` or
+  `tcp://host:port` (a path after the port is fine) with a lowercase scheme and
+  no user, password, query or fragment, so `http(s)://` addresses and `tcp://`
+  without a port, which were accepted before, are refused; certificates must
+  parse, a client certificate needs its key, and a unix socket takes no TLS.
+  The host list and the logs no longer show a user and password stored in an
+  older host address.
   Maintenance windows that cover the local host are listed in the log for
   review, and an address stored on the local host itself is reported by the
   diagnostics. Disabling or deleting the local host, which every user shares,

@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -232,21 +234,40 @@ var ErrInvalidConnection = errors.New("invalid connection settings")
 // a stored address.
 var ErrNotTCPHost = errors.New("only a tcp host's connection settings can be edited; delete and add an ssh host again")
 
-// DialableDockerAddress reports whether addr is a unix:// socket path or a
-// tcp://host:port URL — what a tcp host's client can dial.
-func DialableDockerAddress(addr string) bool { return dialableDockerAddress(addr) }
-
-// ValidateTCPAddress checks an address for a tcp host: unix:///path/to.sock or
-// tcp://host:port, with no credentials, query or fragment (none of them mean
-// anything to the Docker client, and credentials would end up in the audit log
-// and the host list).
+// ValidateTCPAddress checks an address for a tcp host:
+//
+//   - unix:///path/to.sock, or
+//   - tcp://host:port, optionally with a path (the Docker client uses it as
+//     its base path);
+//
+// with the scheme in lowercase exactly (the client hands it to net.Dial, which
+// knows "tcp", not "TCP"), and no user, password, query or fragment: none of
+// them mean anything to the Docker client, and credentials would end up in the
+// audit log and the host list. http(s):// and an address without a port are
+// refused.
 func ValidateTCPAddress(addr string) error {
-	if !dialableDockerAddress(addr) {
-		return fmt.Errorf("%w: the address must be unix:///path/to.sock or tcp://host:port", ErrInvalidConnection)
+	bad := fmt.Errorf("%w: the address must be unix:///path/to.sock or tcp://host:port", ErrInvalidConnection)
+	if !strings.HasPrefix(addr, "tcp://") && !strings.HasPrefix(addr, "unix://") {
+		return bad
 	}
-	u, _ := url.Parse(addr) // parsed by dialableDockerAddress
-	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(addr, "#") {
+	if strings.ContainsAny(addr, "?#@") {
 		return fmt.Errorf("%w: the address can't carry a user, password, query or fragment", ErrInvalidConnection)
+	}
+	u, err := url.Parse(addr)
+	if err != nil {
+		return bad
+	}
+	switch u.Scheme {
+	case "unix":
+		if u.Host != "" || !strings.HasPrefix(u.Path, "/") || len(u.Path) < 2 {
+			return bad
+		}
+	case "tcp":
+		if u.Hostname() == "" || u.Port() == "" {
+			return bad
+		}
+	default:
+		return bad
 	}
 	return nil
 }
@@ -260,35 +281,73 @@ func ValidateTLSPair(cert, key string) error {
 	return nil
 }
 
+// ValidateTLSSettings checks a tcp host's TLS settings the way its client will
+// use them, so a broken PEM is a clear error now rather than a host that never
+// connects: the CA must parse as certificates, the client certificate and key
+// must be a matching pair (both or neither), and a unix:// socket takes no TLS
+// at all (the TLS transport dials TCP).
+func ValidateTLSSettings(addr, ca, cert, key string) error {
+	if err := ValidateTLSPair(cert, key); err != nil {
+		return err
+	}
+	if strings.HasPrefix(addr, "unix://") && (ca != "" || cert != "" || key != "") {
+		return fmt.Errorf("%w: a unix:// socket is local and takes no TLS settings", ErrInvalidConnection)
+	}
+	if ca != "" && !x509.NewCertPool().AppendCertsFromPEM([]byte(ca)) {
+		return fmt.Errorf("%w: the CA is not a PEM certificate", ErrInvalidConnection)
+	}
+	if cert != "" {
+		if _, err := tls.X509KeyPair([]byte(cert), []byte(key)); err != nil {
+			return fmt.Errorf("%w: the client certificate and key are not a valid PEM pair", ErrInvalidConnection)
+		}
+	}
+	return nil
+}
+
 // RedactAddress drops any user/password from an address before it is shown or
 // logged. Addresses are validated without them now, but an older row may hold
-// one.
+// one. It doesn't rely on URL parsing, which fails on exactly the odd strings
+// an old row may hold: whatever precedes the last '@' of the authority goes,
+// and an address with an '@' it can't place is not shown at all.
 func RedactAddress(addr string) string {
-	u, err := url.Parse(addr)
-	if err != nil || u.User == nil {
-		return addr
+	prefix, rest := "", addr
+	if i := strings.Index(addr, "://"); i >= 0 {
+		prefix, rest = addr[:i+3], addr[i+3:]
 	}
-	u.User = nil
-	return u.String()
+	auth, tail := rest, ""
+	if j := strings.IndexAny(rest, "/?#"); j >= 0 {
+		auth, tail = rest[:j], rest[j:]
+	}
+	if k := strings.LastIndex(auth, "@"); k >= 0 {
+		auth = auth[k+1:]
+	}
+	if strings.Contains(tail, "@") {
+		return "<redacted>"
+	}
+	return prefix + auth + tail
 }
 
 // liftsQuarantine says whether new connection settings resolve the reason a
-// host was quarantined for.
+// host was quarantined for. The address must be a valid one (ValidateTCPAddress)
+// in every case.
 //
-//   - bad-address: the address could not be dialled; a dialable one fixes it.
-//   - no-tls: the address was always dialable, but the TLS came from the
-//     environment. Only settings that really make the client speak TLS fix it;
-//     re-saving the address, or adding just a key, would still dial plain HTTP.
-//   - anything else (unknown, e.g. written by hand): both conditions.
+//   - bad-address: the address could not be dialled; a valid one fixes it.
+//   - no-tls: the address was dialable, but the TLS came from the environment.
+//     Settings that make the client speak TLS fix it, and so does a unix://
+//     socket (local; nothing crosses the network). Re-saving the address or
+//     clearing the CA would still dial plain HTTP.
+//   - anything else (unknown or empty, e.g. written by hand): TLS, strictly.
 func liftsQuarantine(code string, c HostConnection) bool {
-	if !dialableDockerAddress(c.Address) {
+	if ValidateTCPAddress(c.Address) != nil {
 		return false
 	}
 	switch code {
 	case QuarantineBadAddress:
 		return true
-	default: // QuarantineNoTLS and unknown codes
-		// The certificate/key pairing is already enforced (ValidateTLSPair).
+	case QuarantineNoTLS:
+		return c.UsesTLS() || strings.HasPrefix(c.Address, "unix://")
+	default:
+		// The certificate/key pairing is already enforced (ValidateTLSSettings).
 		return c.UsesTLS()
 	}
 }
@@ -304,7 +363,7 @@ var hostUpdateBetween func() error
 // editing different fields at once don't revert each other.
 //
 // A connection change must be valid (ValidateTCPAddress for a new address,
-// ValidateTLSPair for the result) and is refused for a host that isn't kind
+// ValidateTLSSettings for the result) and is refused for a host that isn't kind
 // tcp. It lifts a quarantine (Host.Quarantine) in the same statement when the
 // new settings resolve its reason (see liftsQuarantine). The TLS key is
 // encrypted at rest, as in CreateHost.
@@ -342,7 +401,7 @@ func (s *Store) UpdateHost(ctx context.Context, id int64, upd HostUpdate) (HostU
 				return res, err
 			}
 		}
-		if err := ValidateTLSPair(c.TLSCert, c.TLSKey); err != nil {
+		if err := ValidateTLSSettings(c.Address, c.TLSCA, c.TLSCert, c.TLSKey); err != nil {
 			return res, err
 		}
 		quarantine, code := cur.Quarantine, cur.QuarantineCode
@@ -428,7 +487,8 @@ const (
 // always use the default socket, leaving them alone would silently send their
 // projects to a different daemon under the old name.
 //
-//   - a unix:// or tcp:// address becomes kind 'tcp' with the same address:
+//   - a unix:// or tcp:// address (any case) becomes kind 'tcp' with the same
+//     address, its scheme lowercased:
 //     the daemon it always reached, now as a remote host with its own scope
 //     (it no longer counts as the shared local host every user can see);
 //   - any other address cannot be dialled as a tcp host, so the row becomes
@@ -437,9 +497,10 @@ const (
 //   - envTLS says the process environment carries Docker TLS settings
 //     (DOCKER_TLS_VERIFY / DOCKER_CERT_PATH). A local row's client took its TLS
 //     from there, while a tcp host's TLS comes only from its stored PEMs, so a
-//     tcp:// row converted as is would dial the daemon in plain HTTP. It is
-//     disabled and quarantined instead, for an admin to edit in its
-//     certificates (key files are not copied into the database behind their
+//     tcp:// row converted as is would dial the daemon in plain HTTP. With
+//     envTLS set, EVERY stray that isn't a unix socket — whatever its address
+//     looks like — is disabled and quarantined with the no-tls code instead,
+//     for an admin to edit in its certificates (key files are not copied into the database behind their
 //     back). Disabled alone would not do: it only stops the monitor, and
 //     enabling the host again would dial it in plain HTTP.
 //
@@ -487,24 +548,35 @@ func (s *Store) MigrateStrayLocalHosts(ctx context.Context, envTLS bool) ([]stri
 	}
 	var out []string
 	for _, h := range found {
-		if envTLS && strings.HasPrefix(h.addr, "tcp://") && dialableDockerAddress(h.addr) {
+		shown := RedactAddress(h.addr) // a legacy address may carry credentials
+		// Schemes compare case-insensitively here (url.Parse lowers them):
+		// "TCP://h:2376" is the same daemon as "tcp://h:2376".
+		u, perr := url.Parse(h.addr)
+		unixSocket := perr == nil && u.Scheme == "unix" && dialableDockerAddress(h.addr)
+		if envTLS && !unixSocket {
+			// The old local row took its TLS from the environment. Whatever its
+			// address looks like, unless it is a local socket, it may have been
+			// reached over TLS that a tcp host would not use: quarantine it
+			// with the reason that only real TLS (or a socket) clears.
 			if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp', disabled = 1, quarantine = ?, quarantine_code = ? WHERE id = ?`, quarantineNoTLS, QuarantineNoTLS, h.id); err != nil {
 				return nil, err
 			}
-			out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q, reached with the TLS settings in DOCKER_TLS_VERIFY/DOCKER_CERT_PATH; converted to a tcp host and QUARANTINED so it is never dialled without TLS — edit its connection settings to add its CA, certificate and key, or delete it", h.id, h.name, h.addr))
+			out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q, reached with the TLS settings in DOCKER_TLS_VERIFY/DOCKER_CERT_PATH; converted to a tcp host and QUARANTINED so it is never dialled without TLS — edit its connection settings to add its CA, certificate and key, or delete it", h.id, h.name, shown))
 			continue
 		}
 		if dialableDockerAddress(h.addr) {
-			if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp' WHERE id = ?`, h.id); err != nil {
+			// Lowercase the scheme: the Docker client dials it as given.
+			addr := strings.ToLower(u.Scheme) + h.addr[len(u.Scheme):]
+			if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp', address = ? WHERE id = ?`, addr, h.id); err != nil {
 				return nil, err
 			}
-			out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q; converted to a tcp host with that address", h.id, h.name, h.addr))
+			out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q; converted to a tcp host with that address", h.id, h.name, RedactAddress(addr)))
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp', disabled = 1, quarantine = ?, quarantine_code = ? WHERE id = ?`, quarantineBadAddress, QuarantineBadAddress, h.id); err != nil {
 			return nil, err
 		}
-		out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q, which is not a unix:// or tcp:// URL; converted to a tcp host and QUARANTINED — edit its address, or delete it", h.id, h.name, h.addr))
+		out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q, which is not a unix:// or tcp:// URL; converted to a tcp host and QUARANTINED — edit its address, or delete it", h.id, h.name, shown))
 	}
 	if len(found) > 0 {
 		windows, err := maintenanceWindowsOnHost0(ctx, tx)

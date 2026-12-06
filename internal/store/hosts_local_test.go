@@ -207,6 +207,7 @@ func TestUpdateHost_NoTLSQuarantineNeedsRealTLS(t *testing.T) {
 	if h, _ := s.HostByID(ctx, id); h.Kind != "tcp" || h.TLSCA != "" || h.TLSCert != "" || h.Quarantine == "" {
 		t.Fatalf("fixture is not the migrated shape: %+v", h)
 	}
+	ca, cert, key := testTLS(t)
 	for name, p := range map[string]ConnectionPatch{
 		"same address": {Address: strp("tcp://10.0.0.5:2376")},
 		"empty CA":     {TLSCA: strp("")},
@@ -225,11 +226,11 @@ func TestUpdateHost_NoTLSQuarantineNeedsRealTLS(t *testing.T) {
 		t.Errorf("a key without a certificate = %v, want ErrInvalidConnection", err)
 	}
 	// CA + client certificate + key: TLS, lifted.
-	r, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &ConnectionPatch{TLSCA: strp("CA"), TLSCert: strp("CERT"), TLSKey: strp("KEY")}})
+	r, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &ConnectionPatch{TLSCA: strp(ca), TLSCert: strp(cert), TLSKey: strp(key)}})
 	if err != nil || !r.Lifted {
 		t.Fatalf("real TLS settings = %+v, %v; want lifted", r, err)
 	}
-	if h, _ := s.HostByID(ctx, id); h.Quarantine != "" || h.QuarantineCode != "" || h.TLSKey != "KEY" {
+	if h, _ := s.HostByID(ctx, id); h.Quarantine != "" || h.QuarantineCode != "" || h.TLSKey != key {
 		t.Errorf("after lifting: %+v", h)
 	}
 }
@@ -249,7 +250,8 @@ func TestUpdateHost_UndialableAddressKeepsQuarantine(t *testing.T) {
 	if _, err := s.MigrateStrayLocalHosts(ctx, false); err != nil {
 		t.Fatal(err)
 	}
-	r, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &ConnectionPatch{TLSCA: strp("CA")}})
+	ca, _, _ := testTLS(t)
+	r, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &ConnectionPatch{TLSCA: strp(ca)}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,14 +271,24 @@ func TestUpdateHost_ValidatesConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ca, cert, key := testTLS(t)
+	_, otherCert, _ := testTLS(t)
 	for _, p := range []ConnectionPatch{
 		{Address: strp("tcp://user:pass@10.0.0.5:2376")},
 		{Address: strp("tcp://10.0.0.5:2376?x=1")},
+		{Address: strp("tcp://10.0.0.5:2376?")}, // bare '?' (ForceQuery)
 		{Address: strp("tcp://10.0.0.5:2376#frag")},
 		{Address: strp("tcp://10.0.0.5:2376#")},
 		{Address: strp("ssh://admin@10.0.0.5")},
-		{TLSCert: strp("CERT")},
-		{TLSKey: strp("KEY")},
+		{Address: strp("TCP://10.0.0.5:2376")}, // net.Dial knows "tcp", not "TCP"
+		{Address: strp("https://10.0.0.5:2376")},
+		{Address: strp("tcp://10.0.0.5")}, // no port
+		{TLSCert: strp(cert)},
+		{TLSKey: strp(key)},
+		{TLSCA: strp("not a certificate")},
+		{TLSCert: strp(otherCert), TLSKey: strp(key)}, // not a pair
+		{TLSCert: strp("garbage"), TLSKey: strp("garbage")},
+		{Address: strp("unix:///run/docker.sock"), TLSCA: strp(ca)}, // a socket takes no TLS
 	} {
 		if _, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &p}); !errors.Is(err, ErrInvalidConnection) {
 			t.Errorf("%+v = %v, want ErrInvalidConnection", p, err)
@@ -289,11 +301,12 @@ func TestUpdateHost_ValidatesConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.UpdateHost(ctx, ssh, HostUpdate{Connection: &ConnectionPatch{TLSCA: strp("CA")}}); !errors.Is(err, ErrNotTCPHost) {
+	if _, err := s.UpdateHost(ctx, ssh, HostUpdate{Connection: &ConnectionPatch{TLSCA: strp(ca)}}); !errors.Is(err, ErrNotTCPHost) {
 		t.Errorf("an ssh host's connection edit = %v, want ErrNotTCPHost", err)
 	}
-	if got := RedactAddress("tcp://user:pass@10.0.0.5:2376"); got != "tcp://10.0.0.5:2376" {
-		t.Errorf("RedactAddress = %q", got)
+	// Valid: a path on a tcp address (the client's base path), and real TLS.
+	if _, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &ConnectionPatch{Address: strp("tcp://10.0.0.5:2376/prefix"), TLSCA: strp(ca), TLSCert: strp(cert), TLSKey: strp(key)}}); err != nil {
+		t.Errorf("a valid edit with a path and real TLS = %v", err)
 	}
 }
 
@@ -305,18 +318,156 @@ func TestUpdateHost_MergesOmittedFieldsFromCurrentRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &ConnectionPatch{TLSCA: strp("CA")}}); err != nil {
+	ca, _, _ := testTLS(t)
+	if _, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &ConnectionPatch{TLSCA: strp(ca)}}); err != nil {
 		t.Fatal(err)
 	}
 	r, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &ConnectionPatch{Address: strp("tcp://10.0.0.6:2376")}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Old.TLSCA != "CA" || r.New.TLSCA != "CA" || r.Old.Address != "tcp://10.0.0.5:2376" {
+	if r.Old.TLSCA != ca || r.New.TLSCA != ca || r.Old.Address != "tcp://10.0.0.5:2376" {
 		t.Errorf("result = %+v; want old/new from the current row", r)
 	}
-	if h, _ := s.HostByID(ctx, id); h.TLSCA != "CA" || h.Address != "tcp://10.0.0.6:2376" {
+	if h, _ := s.HostByID(ctx, id); h.TLSCA != ca || h.Address != "tcp://10.0.0.6:2376" {
 		t.Errorf("an address edit reverted the CA: %+v", h)
+	}
+}
+
+// With TLS settings in the environment, EVERY stray local row that isn't a
+// unix socket is quarantined with the no-tls code, whatever its address looks
+// like: "TCP://" (url.Parse lowers the scheme), https://, a leading space.
+// Otherwise an address-only edit could lift it without TLS, or it became an
+// enabled plaintext host. Without env TLS, an upper-case scheme converts with
+// the scheme lowercased.
+func TestMigrateStrayLocalHosts_EnvTLSQuarantinesEveryNonSocket(t *testing.T) {
+	s, ctx := newStore(t)
+	if err := s.EnsureLocalHost(ctx); err != nil {
+		t.Fatal(err)
+	}
+	insert := func(name, addr string) int64 {
+		res, err := s.db.ExecContext(ctx, `INSERT INTO hosts (name, kind, address, created_at) VALUES (?, 'local', ?, '2026-01-01T00:00:00Z')`, name, addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		return id
+	}
+	strays := map[string]int64{
+		"TCP://10.0.0.5:2376":   insert("upper", "TCP://10.0.0.5:2376"),
+		"https://10.0.0.5:2376": insert("https", "https://10.0.0.5:2376"),
+		" tcp://10.0.0.5:2376":  insert("space", " tcp://10.0.0.5:2376"),
+		"ssh://admin@10.0.0.6":  insert("ssh", "ssh://admin@10.0.0.6"),
+	}
+	sock := insert("sock", "UNIX:///run/podman/podman.sock")
+	if _, err := s.MigrateStrayLocalHosts(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	for addr, id := range strays {
+		h, _ := s.HostByID(ctx, id)
+		if h.Kind != "tcp" || !h.Disabled || h.Quarantine == "" || h.QuarantineCode != QuarantineNoTLS {
+			t.Errorf("SECURITY: %q under env TLS = kind %q disabled %v code %q; want tcp, disabled, no-tls quarantine", addr, h.Kind, h.Disabled, h.QuarantineCode)
+		}
+		// An address-only edit to a valid tcp address must not lift it.
+		if r, err := s.UpdateHost(ctx, id, HostUpdate{Connection: &ConnectionPatch{Address: strp("tcp://10.0.0.5:2376")}}); err != nil || r.Lifted {
+			t.Errorf("SECURITY: %q: an address-only edit = %+v, %v; want no lift", addr, r, err)
+		}
+	}
+	if h, _ := s.HostByID(ctx, sock); h.Kind != "tcp" || h.Disabled || h.Quarantine != "" || h.Address != "unix:///run/podman/podman.sock" {
+		t.Errorf("a unix socket under env TLS = %+v; want an enabled tcp host, scheme lowercased", h)
+	}
+
+	s2, ctx2 := newStore(t)
+	if err := s2.EnsureLocalHost(ctx2); err != nil {
+		t.Fatal(err)
+	}
+	res, err := s2.db.ExecContext(ctx2, `INSERT INTO hosts (name, kind, address, created_at) VALUES ('upper', 'local', 'TCP://10.0.0.5:2375', '2026-01-01T00:00:00Z')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := res.LastInsertId()
+	if _, err := s2.MigrateStrayLocalHosts(ctx2, false); err != nil {
+		t.Fatal(err)
+	}
+	if h, _ := s2.HostByID(ctx2, id); h.Kind != "tcp" || h.Address != "tcp://10.0.0.5:2375" || h.Quarantine != "" {
+		t.Errorf("TCP:// without env TLS = %+v; want tcp://10.0.0.5:2375, not quarantined", h)
+	}
+}
+
+// A no-tls quarantine also lifts for a unix:// socket without TLS: it is
+// local, nothing crosses the network. An unknown or empty code is strict:
+// only TLS lifts it.
+func TestUpdateHost_LiftRulesByCode(t *testing.T) {
+	ca, _, _ := testTLS(t)
+	sock := HostConnection{Address: "unix:///run/docker.sock"}
+	plain := HostConnection{Address: "tcp://10.0.0.5:2376"}
+	withCA := HostConnection{Address: "tcp://10.0.0.5:2376", TLSCA: ca}
+	for _, c := range []struct {
+		code string
+		conn HostConnection
+		want bool
+	}{
+		{QuarantineNoTLS, sock, true},
+		{QuarantineNoTLS, plain, false},
+		{QuarantineNoTLS, withCA, true},
+		{QuarantineBadAddress, plain, true},
+		{QuarantineBadAddress, HostConnection{Address: "ssh://x@h"}, false},
+		{"", plain, false},
+		{"", sock, false},
+		{"", withCA, true},
+		{"something-else", plain, false},
+		{"something-else", withCA, true},
+		{QuarantineNoTLS, HostConnection{Address: "TCP://10.0.0.5:2376", TLSCA: ca}, false},
+	} {
+		if got := liftsQuarantine(c.code, c.conn); got != c.want {
+			t.Errorf("liftsQuarantine(%q, %+v) = %v, want %v", c.code, c.conn, got, c.want)
+		}
+	}
+}
+
+// Credentials an old row stored in its address never get shown: redaction
+// doesn't depend on the address parsing as a URL.
+func TestRedactAddress(t *testing.T) {
+	for in, want := range map[string]string{
+		"tcp://user:pass@10.0.0.5:2376": "tcp://10.0.0.5:2376",
+		"tcp://u:p w@h:2375":            "tcp://h:2375",
+		"u:p@h:2375":                    "h:2375",
+		"tcp://u:p@h:2375/base":         "tcp://h:2375/base",
+		"tcp://u:p/x@h:2375":            "<redacted>",
+		"tcp://10.0.0.5:2376":           "tcp://10.0.0.5:2376",
+		"unix:///run/docker.sock":       "unix:///run/docker.sock",
+		"tcp://a@b:pa@ss@h:1":           "tcp://h:1",
+	} {
+		if got := RedactAddress(in); got != want {
+			t.Errorf("RedactAddress(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// The migration's log lines don't print a legacy address's credentials.
+func TestMigrateStrayLocalHosts_LogRedactsCredentials(t *testing.T) {
+	for _, envTLS := range []bool{false, true} {
+		s, ctx := newStore(t)
+		if err := s.EnsureLocalHost(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for i, addr := range []string{"tcp://deploy:hunter2@10.0.0.5:2375", "ssh://deploy:hunter2@10.0.0.6"} {
+			if _, err := s.db.ExecContext(ctx, `INSERT INTO hosts (name, kind, address, created_at) VALUES (?, 'local', ?, '2026-01-01T00:00:00Z')`, fmt.Sprintf("legacy-%d", i), addr); err != nil {
+				t.Fatal(err)
+			}
+		}
+		msgs, err := s.MigrateStrayLocalHosts(ctx, envTLS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(msgs) < 2 {
+			t.Fatalf("envTLS=%v: want a line per converted host, got %q", envTLS, msgs)
+		}
+		for _, m := range msgs {
+			if strings.Contains(m, "hunter2") {
+				t.Errorf("SECURITY: envTLS=%v log line prints credentials: %s", envTLS, m)
+			}
+		}
 	}
 }
 

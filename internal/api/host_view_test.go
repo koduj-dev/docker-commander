@@ -36,3 +36,17 @@ func TestHostView(t *testing.T) {
 		t.Errorf("health not applied: %v", row)
 	}
 }
+
+// A legacy tcp/local address may hold a user and password, and non-admin
+// readers see the host list: it is redacted there. An ssh address's user is
+// the login name and stays.
+func TestHostView_RedactsLegacyCredentials(t *testing.T) {
+	row := hostView(store.Host{Kind: "tcp", Address: "tcp://deploy:hunter2@10.0.0.5:2375"}, monitor.HostHealth{}, false)
+	if row["address"] != "tcp://10.0.0.5:2375" {
+		t.Errorf("SECURITY: tcp address shown as %v", row["address"])
+	}
+	row = hostView(store.Host{Kind: "ssh", Address: "deploy@box.lan"}, monitor.HostHealth{}, false)
+	if row["address"] != "deploy@box.lan" {
+		t.Errorf("ssh address shown as %v, want the login kept", row["address"])
+	}
+}

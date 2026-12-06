@@ -41,17 +41,19 @@ rootless Docker or Podman socket. A local host now always uses the default
 socket, so at startup Docker Commander converts every such extra local host into
 the host it really was:
 
-- an address `unix:///path/to.sock` or `tcp://host:port` → a **TCP** host with
-  the same address, which reaches the same daemon as before;
+- an address `unix:///path/to.sock` or `tcp://host:port` (in any letter case)
+  → a **TCP** host with the same address, scheme in lowercase, which reaches
+  the same daemon as before;
 - any other address (for example `ssh://…`) → a TCP host that is
   **quarantined**: edit its address, or delete it and add the daemon again
   with the right type;
-- a `tcp://` address while `DOCKER_TLS_VERIFY` or `DOCKER_CERT_PATH` is set for
-  Docker Commander → a TCP host that is **quarantined**. The old local host took
-  its TLS certificates from those variables; a TCP host uses only the
+- while `DOCKER_TLS_VERIFY` or `DOCKER_CERT_PATH` is set for Docker Commander,
+  **every** extra local host that isn't a `unix://` socket, whatever its
+  address looks like → a TCP host that is **quarantined**. The old local host
+  took its TLS certificates from those variables; a TCP host uses only the
   certificates stored with it, so converted as is it would connect without TLS.
-  Edit its connection settings to add its CA, certificate and key, or delete
-  it.
+  Edit its connection settings to add its CA, certificate and key (and fix its
+  address if needed), or delete it.
 
 A quarantined host is also disabled, but quarantine goes further: Docker
 Commander makes **no connection to it at all**, for the dashboard, deploys or
@@ -66,8 +68,14 @@ and/or `tlsKey` (fields left out keep their value).
   certificates alone does not.
 - Quarantined because its TLS came from the environment: only settings that
   make it connect with TLS lift it, that is a CA and/or a client certificate
-  (with its key). Saving the same address again, or clearing the CA, leaves it
-  connecting in plain HTTP, so it stays quarantined.
+  (with its key), or an address that is a local `unix://` socket (nothing
+  crosses the network). Saving the same address again, or clearing the CA,
+  leaves it connecting in plain HTTP, so it stays quarantined.
+
+The settings are checked as a whole after the edit. A host stored with half a
+TLS pair (a certificate without its key, or the reverse) can only be edited
+together with a fix for the pair, and certificates that don't parse are
+refused rather than saved.
 
 The host keeps its id, so its projects stay attached. Deleting it works too.
 The host list in the API carries the reason as `quarantine`. The Hosts page
@@ -77,14 +85,23 @@ the API.
 Editing a host's connection settings is possible for TCP hosts only (an SSH
 host's trusted key belongs to its address) and is **admin only**: the host keeps
 its id, so its projects and every user's deploys follow the new address. The
-same rules apply when adding a TCP host: the address must be
-`unix:///path/to.sock` or `tcp://host:port`, without a user, password, query or
-fragment, and a client certificate comes with its key (both or neither). The
-audit log records the old and new address (any stored user and password left
+same rules apply when adding a TCP host:
+
+- the address is `unix:///path/to.sock` or `tcp://host:port`, optionally with a
+  path after the port (`tcp://host:2375/prefix`, used as the API base path).
+  The scheme must be lowercase. A user, password, query or fragment is refused,
+  and so are `http://` / `https://` addresses and a `tcp://` address without a
+  port, which older versions accepted;
+- the CA must be PEM certificates, and a client certificate comes with its key
+  (both or neither) as a matching PEM pair;
+- a `unix://` socket takes no TLS settings.
+
+The audit log records the old and new address (any stored user and password left
 out), which TLS fields changed (never their values) and whether a quarantine
 was lifted (`host.connection`).
 
-Each conversion is written to the log (`hosts: host N (…) was a local host…`).
+Each conversion is written to the log (`hosts: host N (…) was a local host…`),
+with any user and password in the old address left out, as in the host list.
 A converted host is no longer the shared local host, so users whose role is
 limited to certain hosts need it added to their role to keep seeing it.
 

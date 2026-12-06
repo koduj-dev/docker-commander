@@ -38,13 +38,13 @@ func (s *Server) handleCreateHost(w http.ResponseWriter, r *http.Request) {
 	}
 	switch b.Kind {
 	case "tcp":
-		// The same rules as editing one: a dialable address without
-		// credentials, query or fragment, and a certificate with its key.
+		// The same rules as editing one: a valid address without credentials,
+		// query or fragment, and TLS settings that parse and fit it.
 		if err := store.ValidateTCPAddress(b.Address); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := store.ValidateTLSPair(b.TLSCert, b.TLSKey); err != nil {
+		if err := store.ValidateTLSSettings(b.Address, b.TLSCA, b.TLSCert, b.TLSKey); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}

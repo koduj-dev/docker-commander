@@ -51,8 +51,15 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 
 // hostView is the safe view of a host for the host list: never TLS key material.
 func hostView(h store.Host, hh monitor.HostHealth, probed bool) map[string]any {
+	addr := h.Address
+	if h.Kind != "ssh" {
+		// A legacy tcp/local address may carry a user and password, and
+		// non-admin readers see this list. (An ssh address's user@ is just
+		// the login name, not a secret.)
+		addr = store.RedactAddress(addr)
+	}
 	row := map[string]any{
-		"id": h.ID, "name": h.Name, "kind": h.Kind, "address": h.Address,
+		"id": h.ID, "name": h.Name, "kind": h.Kind, "address": addr,
 		"alertEmail": h.AlertEmail, "disabled": h.Disabled,
 		"reachable": true,
 	}
