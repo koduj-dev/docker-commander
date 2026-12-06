@@ -20,6 +20,8 @@ All notable changes to Docker Commander are documented here. The format follows
   size** while it is read (a log a container writes into its project folder).
   Such files are stored as they were when reading began and listed at the end
   of the backup (#395).
+- Editing a backup job that no longer exists returns 404 instead of
+  reporting success (#399).
 - **APT publish no longer fails when context-commander releases at the same
   time.** Both projects publish into the shared `koduj-dev/apt` repository. When
   the other one pushed first, our push was refused and the new `.deb` packages

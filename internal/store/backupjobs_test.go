@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"testing"
 	"time"
 )
@@ -363,5 +364,24 @@ func TestRecordBackupRun_RollsBackWhenJobIsGone(t *testing.T) {
 	}
 	if n != 0 {
 		t.Errorf("expected the run insert to be rolled back, found %d orphaned rows", n)
+	}
+}
+
+// #399: updating a job that doesn't exist must say so on every path — with a
+// new env the UPDATE matched nothing and reported success, with no env it
+// leaked a raw sql.ErrNoRows.
+func TestUpdateBackupJob_MissingJobIsNotFound(t *testing.T) {
+	s, ctx := newStore(t)
+	j := &BackupJob{Name: "j", Scope: BackupScopeVolume, VolumeName: "v", Image: "busybox", Command: "true"}
+	for name, env := range map[string]map[string]string{
+		"blank env": nil,
+		"new env":   {"K": "v"},
+	} {
+		if err := s.UpdateBackupJob(ctx, 999999, j, env, false); !errors.Is(err, ErrNotFound) {
+			t.Errorf("%s: err = %v, want ErrNotFound", name, err)
+		}
+	}
+	if err := s.UpdateBackupJob(ctx, 999999, j, nil, true); !errors.Is(err, ErrNotFound) {
+		t.Errorf("clear env: err = %v, want ErrNotFound", err)
 	}
 }
