@@ -57,8 +57,9 @@ func hostView(h store.Host, hh monitor.HostHealth, probed bool) map[string]any {
 		"reachable": true,
 	}
 	if h.Quarantine != "" {
-		// Why nothing connects to this host, so the Hosts page can say what to
-		// do about it instead of showing a host that silently never works.
+		// Why nothing connects to this host, so a client can say what to do
+		// about it instead of showing a host that silently never works. (The
+		// Hosts page doesn't render it yet.)
 		row["quarantine"] = h.Quarantine
 	}
 	if probed {

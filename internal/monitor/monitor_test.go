@@ -116,6 +116,29 @@ func TestMonitorMonitoredHostsFallback(t *testing.T) {
 	}
 }
 
+// Disabled and quarantined hosts are not watched. A quarantined host refuses
+// every connection, so watching it — even once someone enables it — would only
+// raise unreachable alerts.
+func TestMonitorMonitoredHostsSkipsDisabledAndQuarantined(t *testing.T) {
+	st, _ := store.Open(":memory:")
+	t.Cleanup(func() { st.Close() })
+	ctx := context.Background()
+	for _, h := range []store.Host{
+		{Name: "ok", Kind: "tcp", Address: "tcp://10.0.0.1:2375"},
+		{Name: "off", Kind: "tcp", Address: "tcp://10.0.0.2:2375", Disabled: true},
+		{Name: "quarantined", Kind: "tcp", Address: "tcp://10.0.0.3:2376", Quarantine: "needs its certificates"},
+	} {
+		if _, err := st.CreateHost(ctx, &h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := New(st, docker.NewManager(st), nil)
+	hosts := m.monitoredHosts(ctx)
+	if len(hosts) != 1 || hosts[0].Name != "ok" {
+		t.Errorf("monitored = %+v; want only the enabled, unquarantined host", hosts)
+	}
+}
+
 // TestNetRatesFromConsecutivePolls covers the throughput the dashboard shows.
 //
 // Docker only gives cumulative counters, so a rate is a difference — and the two

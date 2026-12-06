@@ -112,6 +112,10 @@ in the log.
 
 **Hosts** — `host.connection`, `host.create`, `host.delete`, `host.ports.scan`, `host.trust`, `host.update`
 
+A `host.connection` entry is an admin changing a host's address or TLS
+settings. Its detail gives the old and new address, which TLS fields changed
+(never their values) and whether that lifted a quarantine.
+
 **Diagnostics** — `diagnostics.run`
 
 **Registries** — `registry.create`, `registry.delete`

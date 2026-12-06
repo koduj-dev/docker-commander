@@ -1,12 +1,15 @@
 package docker
 
 import (
+	"database/sql"
 	"errors"
 	"io"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/moby/moby/client"
+	_ "modernc.org/sqlite"
 
 	"github.com/koduj-dev/docker-commander/internal/store"
 )
@@ -65,10 +68,21 @@ func TestPentestLocalRowAddressIsIgnored(t *testing.T) {
 // monitor; every direct operation still built a client for it. No client, no
 // compose environment and no SSH dial may be made for a quarantined host.
 func TestPentestQuarantinedHostIsNeverDialled(t *testing.T) {
-	m, id := managerFixture(t, "tcp://10.255.255.1:2376")
-	if err := m.store.QuarantineHost(t.Context(), id, "needs its TLS certificates"); err != nil {
+	dbPath := filepath.Join(t.TempDir(), "dc.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { st.Close() })
+	id, err := st.CreateHost(t.Context(), &store.Host{Name: "remote", Kind: "tcp", Address: "tcp://10.255.255.1:2376"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only the startup migration quarantines a host; set the column the way it
+	// does.
+	setHostQuarantine(t, dbPath, id, "needs its TLS certificates")
+	m := NewManager(st)
+	t.Cleanup(m.Close)
 	built := 0
 	m.newClient = func(h *store.Host) (*client.Client, io.Closer, error) {
 		built++
@@ -94,7 +108,7 @@ func TestPentestQuarantinedHostIsNeverDialled(t *testing.T) {
 	}
 
 	// New connection settings lift the quarantine, and the host dials again.
-	if err := m.store.UpdateHostConnection(t.Context(), id, "tcp://10.255.255.1:2375", "", "", ""); err != nil {
+	if _, err := m.store.UpdateHost(t.Context(), id, store.HostUpdate{Connection: &store.HostConnection{Address: "tcp://10.255.255.1:2375"}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.Client(t.Context(), id); err != nil || built != 1 {
@@ -109,5 +123,19 @@ func TestPentestQuarantinedHostIsNeverDialled(t *testing.T) {
 	}
 	if _, err := m2.Client(t.Context(), id2); err != nil {
 		t.Errorf("an ordinary disabled host must still get a client: %v", err)
+	}
+}
+
+// setHostQuarantine writes hosts.quarantine directly, as
+// store.MigrateStrayLocalHosts does at startup (nothing else sets it).
+func setHostQuarantine(t *testing.T, dbPath string, id int64, reason string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(t.Context(), `UPDATE hosts SET quarantine = ? WHERE id = ?`, reason, id); err != nil {
+		t.Fatal(err)
 	}
 }
