@@ -81,6 +81,9 @@ func (m *Manager) Client(ctx context.Context, hostID int64) (*client.Client, err
 		m.mu.Unlock()
 		return c, nil
 	}
+	// Taken before the host row is read: a config change (Disconnect) after it
+	// marks this build stale, one before it is already in the row we read.
+	gen := m.gen[hostID]
 	m.mu.Unlock()
 
 	// Built OUTSIDE the lock. For an ssh host buildClient dials synchronously,
@@ -100,6 +103,14 @@ func (m *Manager) Client(ctx context.Context, hostID int64) (*client.Client, err
 	// Two callers can race here; keep the first one cached so a single client is
 	// shared, and close the loser rather than leaking its connection.
 	m.mu.Lock()
+	if m.gen[hostID] != gen {
+		// The host was edited, re-trusted or deleted while we dialled: this
+		// client may point at the old address or trust the old key. Build again
+		// from the current row instead of caching it.
+		m.mu.Unlock()
+		closeClient(c, closer)
+		return m.Client(ctx, hostID)
+	}
 	defer m.mu.Unlock()
 	if existing, ok := m.clients[hostID]; ok {
 		closeClient(c, closer)
@@ -144,12 +155,27 @@ func (m *Manager) ProbeHostKey(ctx context.Context, hostID int64) (keyLine, fing
 	return probeSSHHostKey(h)
 }
 
-// Disconnect drops the cached client for a host (e.g. after it is deleted or
-// reconfigured), so the next use reconnects with fresh settings.
+// Disconnect drops the cached client for a host after its configuration
+// changed (edited, deleted, re-trusted), so the next use reconnects with fresh
+// settings — and a dial already in flight with the old settings is not cached.
 func (m *Manager) Disconnect(hostID int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.gen[hostID]++
+	m.dropLocked(hostID)
+}
+
+// evict drops the cached client for a host whose connection looks dead (the
+// health check's Ping failed). Unlike Disconnect the settings are unchanged, so
+// a dial in flight is still good: on a flapping host, invalidating it would
+// fail every in-flight SSH dial with "host changed".
+func (m *Manager) evict(hostID int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.dropLocked(hostID)
+}
+
+func (m *Manager) dropLocked(hostID int64) {
 	if c, ok := m.clients[hostID]; ok {
 		closeClient(c, m.closers[hostID])
 		delete(m.clients, hostID)

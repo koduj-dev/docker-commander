@@ -361,7 +361,8 @@ func TestSSHConnectionOutlivesTheHandshakeDeadline(t *testing.T) {
 }
 
 // A host edit (Disconnect) while the prober's dial is in flight must not let a
-// connection to the OLD address end up cached for every later caller.
+// connection made with the OLD settings end up cached: it is closed and the
+// dial repeated from the current row.
 func TestSSHDialOvertakenByAHostChangeIsNotCached(t *testing.T) {
 	addr := testSSHServer(t)
 	st, err := store.Open(":memory:")
@@ -369,39 +370,174 @@ func TestSSHDialOvertakenByAHostChangeIsNotCached(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	id, err := st.CreateHost(t.Context(), &store.Host{Name: "h", Kind: "ssh", Address: "u@" + addr})
+	id, err := st.CreateHost(t.Context(), &store.Host{Name: "h", Kind: "ssh", Address: "u@old:22"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := NewManager(st)
 	t.Cleanup(m.Close)
 	dialing, release := make(chan struct{}), make(chan struct{})
-	var dialed *ssh.Client
-	m.dialSSH = func(*store.Host) (*ssh.Client, error) {
-		close(dialing)
-		<-release
+	var mu sync.Mutex
+	var addrs []string
+	var conns []*ssh.Client
+	m.dialSSH = func(h *store.Host) (*ssh.Client, error) {
+		mu.Lock()
+		addrs = append(addrs, h.HostKey)
+		first := len(addrs) == 1
+		mu.Unlock()
+		if first {
+			close(dialing)
+			<-release
+		}
 		c, err := dialTestSSH(t, addr)
-		dialed = c
+		mu.Lock()
+		conns = append(conns, c)
+		mu.Unlock()
 		return c, err
+	}
+	h, _ := st.HostByID(t.Context(), id)
+	done := make(chan *ssh.Client, 1)
+	go func() { c, _ := m.sshClientFor(id, h); done <- c }()
+	<-dialing
+	editHost(t, st, id, "new-key")
+	m.Disconnect(id)
+	close(release)
+	got := <-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(addrs) != 2 || addrs[1] != "new-key" {
+		t.Fatalf("the overtaken dial should be repeated with the new settings, dials: %v", addrs)
+	}
+	if got != conns[1] {
+		t.Error("the caller should get the connection made with the new settings")
+	}
+	m.mu.Lock()
+	cached := m.sshConns[id]
+	m.mu.Unlock()
+	if cached != conns[1] {
+		t.Fatal("a connection dialled for the old host settings was cached")
+	}
+	if _, _, err := conns[0].SendRequest("ping@test", true, nil); err == nil {
+		t.Error("the discarded connection should be closed")
+	}
+}
+
+// editHost changes a host's settings the way re-trusting does (the pinned
+// host key), which is what is followed by Disconnect in the handlers.
+func editHost(t *testing.T, st *store.Store, id int64, key string) {
+	t.Helper()
+	if err := st.SetHostKey(t.Context(), id, key); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The caller loads the host row before calling sshClientFor. An edit landing
+// between that read and the call must not be dialled as if it were current.
+func TestSSHClientForRereadsTheHostAfterItsSnapshot(t *testing.T) {
+	addr := testSSHServer(t)
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	id, err := st.CreateHost(t.Context(), &store.Host{Name: "h", Kind: "ssh", Address: "u@old:22"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(st)
+	t.Cleanup(m.Close)
+	var dialed string
+	m.dialSSH = func(h *store.Host) (*ssh.Client, error) {
+		dialed = h.HostKey
+		return dialTestSSH(t, addr)
+	}
+	stale, _ := st.HostByID(t.Context(), id) // the caller's read
+	editHost(t, st, id, "new-key")
+	m.Disconnect(id)
+	if _, err := m.sshClientFor(id, stale); err != nil {
+		t.Fatal(err)
+	}
+	if dialed != "new-key" {
+		t.Fatalf("dialled with host key %q, want the current one", dialed)
+	}
+}
+
+// Client has the same race: a host edit while its client is being built must
+// not leave a client for the old settings cached.
+func TestClientBuildOvertakenByAHostChangeIsNotCached(t *testing.T) {
+	m, id := managerFixture(t, "tcp://127.0.0.1:1")
+	dialing, release := make(chan struct{}), make(chan struct{})
+	var mu sync.Mutex
+	var keys []string
+	var built []*client.Client
+	m.newClient = func(h *store.Host) (*client.Client, io.Closer, error) {
+		mu.Lock()
+		keys = append(keys, h.HostKey)
+		first := len(keys) == 1
+		mu.Unlock()
+		if first {
+			close(dialing)
+			<-release
+		}
+		c, err := client.New(client.WithHost(h.Address))
+		mu.Lock()
+		built = append(built, c)
+		mu.Unlock()
+		return c, nil, err
+	}
+	done := make(chan *client.Client, 1)
+	go func() { c, _ := m.Client(context.Background(), id); done <- c }()
+	<-dialing
+	editHost(t, m.store, id, "new-key")
+	m.Disconnect(id)
+	close(release)
+	got := <-done
+	mu.Lock()
+	defer mu.Unlock()
+	if len(keys) != 2 || keys[1] != "new-key" {
+		t.Fatalf("the overtaken build should be repeated with the new settings, builds saw keys %v", keys)
+	}
+	if got != built[1] {
+		t.Fatal("the client built with the old settings was returned/cached")
+	}
+}
+
+// A failed health Ping evicts the client but changes no settings: an SSH dial
+// in flight must still be used, not thrown away as "host changed" — on a
+// flapping host that failed every dial.
+func TestHealthEvictionDoesNotInvalidateAnInFlightDial(t *testing.T) {
+	addr := testSSHServer(t)
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	id, err := st.CreateHost(t.Context(), &store.Host{Name: "h", Kind: "ssh", Address: "u@x:22"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(st)
+	t.Cleanup(m.Close)
+	dialing, release := make(chan struct{}), make(chan struct{})
+	var dials atomic.Int32
+	m.dialSSH = func(*store.Host) (*ssh.Client, error) {
+		if dials.Add(1) == 1 {
+			close(dialing)
+			<-release
+		}
+		return dialTestSSH(t, addr)
 	}
 	h, _ := st.HostByID(t.Context(), id)
 	done := make(chan error, 1)
 	go func() { _, err := m.sshClientFor(id, h); done <- err }()
 	<-dialing
-	m.Disconnect(id) // the host is edited meanwhile
+	m.evict(id) // what Ping does on failure
 	close(release)
-	if err := <-done; err == nil {
-		t.Error("a dial overtaken by a host change should not be returned")
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
-	m.mu.Lock()
-	_, cached := m.sshConns[id]
-	m.mu.Unlock()
-	if cached {
-		t.Fatal("a connection dialled for the old host settings was cached")
-	}
-	if dialed != nil {
-		if _, _, err := dialed.SendRequest("ping@test", true, nil); err == nil {
-			t.Error("the discarded connection should be closed")
-		}
+	if n := dials.Load(); n != 1 {
+		t.Errorf("a health eviction made the in-flight dial be repeated (%d dials)", n)
 	}
 }

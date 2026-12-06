@@ -227,9 +227,6 @@ func (m *Manager) probeTarget(ctx context.Context, hostID int64) (probeDialer, s
 	}
 }
 
-// errHostChanged is returned for an SSH dial overtaken by a host change.
-var errHostChanged = errors.New("ssh: the host was changed while connecting — try again")
-
 // sshClientFor returns a cached SSH connection for the host, dialing one on
 // first use. It is separate from the Docker client's own tunnel.
 //
@@ -237,6 +234,10 @@ var errHostChanged = errors.New("ssh: the host was changed while connecting — 
 // an SSH handshake froze every Docker call for every host, local included,
 // while one peer stalled (#386). Two racing callers may both dial; the first
 // to finish is kept and the other connection closed.
+//
+// h is what the caller loaded; the host is read again AFTER the generation
+// snapshot, so a config change that landed between the caller's read and this
+// call can't slip through as "current".
 func (m *Manager) sshClientFor(hostID int64, h *store.Host) (*ssh.Client, error) {
 	m.mu.Lock()
 	if c, ok := m.sshConns[hostID]; ok {
@@ -246,20 +247,26 @@ func (m *Manager) sshClientFor(hostID int64, h *store.Host) (*ssh.Client, error)
 	gen := m.gen[hostID]
 	m.mu.Unlock()
 
+	if fresh, err := m.store.HostByID(context.Background(), hostID); err == nil {
+		h = fresh
+	} else if errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
 	c, err := m.dialSSH(h)
 	if err != nil {
 		return nil, err
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	// The host was edited, re-trusted or deleted while we dialled: this
-	// connection may go to the old address or trust the old key. Drop it
-	// rather than cache it for every later caller.
+	// connection may go to the old address or trust the old key. Drop it and
+	// dial again from the current row rather than cache it for every caller.
 	if m.gen[hostID] != gen {
+		m.mu.Unlock()
 		_ = c.Close()
-		return nil, errHostChanged
+		return m.sshClientFor(hostID, h)
 	}
+	defer m.mu.Unlock()
 	if existing, ok := m.sshConns[hostID]; ok {
 		_ = c.Close()
 		return existing, nil
