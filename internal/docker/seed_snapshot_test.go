@@ -212,3 +212,50 @@ func TestSeedSnapshotIsBounded_Integration(t *testing.T) {
 		t.Errorf("the refused snapshot left %d helper(s) running on the host", len(list.Items))
 	}
 }
+
+// A volume that existed at snapshot time but was removed by the failed deploy
+// (`down -v`, say) must be recreated by the restore. The volume browser's
+// helper refuses missing volumes since GHSA-7jmp-rrpg-9372, so the restore has
+// to create it explicitly — it used to rely on Docker creating it implicitly.
+func TestSeedSnapshotRecreatesARemovedVolume_Integration(t *testing.T) {
+	m, ctx := newManager(t)
+	const slug = "seed-snapshot-recreate"
+	html := ProjectBind{Service: "web", Target: "/usr/share/nginx/html", Rel: "html"}
+	vol := SeedVolumeName(slug, "html")
+	t.Cleanup(func() { removeSeedVolume(t, m, 0, vol) })
+
+	src := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(src, "html"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(src, "html", "index.html"), "kept")
+	if err := m.SeedProjectBinds(ctx, 0, src, slug, []ProjectBind{html}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := m.SnapshotSeedVolumes(ctx, 0, slug, []ProjectBind{html})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Discard(ctx)
+
+	removeSeedVolume(t, m, 0, vol) // what the failed deploy did
+	cli, err := m.Client(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.VolumeInspect(ctx, vol, client.VolumeInspectOptions{}); !cerrdefs.IsNotFound(err) {
+		t.Fatalf("the volume is still there, so this test proves nothing: %v", err)
+	}
+
+	if err := snap.Restore(ctx); err != nil {
+		t.Fatalf("restore of a removed volume: %v", err)
+	}
+	id, err := m.volumeHelper(ctx, 0, vol)
+	if err != nil {
+		t.Fatalf("the restored volume is missing: %v", err)
+	}
+	out, stderr, code, err := execCapture(ctx, cli, id, []string{"cat", "/data/index.html"})
+	if err != nil || code != 0 || strings.TrimSpace(out) != "kept" {
+		t.Errorf("restored content = %q (%v %s), want \"kept\"", out, err, stderr)
+	}
+}

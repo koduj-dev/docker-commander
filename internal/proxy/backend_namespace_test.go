@@ -26,10 +26,12 @@ import (
 // the network.
 func TestResolveBackendRefusesARemoteLocalDaemon(t *testing.T) {
 	st, ctx := newTestStore(t)
-	// A "local" host row (Kind == "local", so defaultHostID picks it for
-	// hostID <= 0) whose Address is a remote TCP endpoint — the exact shape
-	// DOCKER_HOST-via-FromEnv or an explicit Address can produce.
-	if _, err := st.CreateHost(ctx, &store.Host{Name: "local", Kind: "local", Address: "tcp://192.0.2.1:2375"}); err != nil {
+	// The local host row (defaultHostID picks it for hostID <= 0) with the
+	// environment pointing "local" at a remote TCP endpoint — DOCKER_HOST is
+	// the only thing that decides where a local host goes (its Address is
+	// ignored since GHSA-9cp3-6qrv-wpvq).
+	t.Setenv("DOCKER_HOST", "tcp://192.0.2.1:2375")
+	if err := st.EnsureLocalHost(ctx); err != nil {
 		t.Fatal(err)
 	}
 	pid, err := st.CreateProject(ctx, &store.Project{Name: "App", Slug: "app", HostID: 0, CreatedBy: "admin"})

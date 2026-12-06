@@ -51,7 +51,7 @@ func newHostScopedServer(t *testing.T, inScope int64) (*httptest.Server, *store.
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	ctx := context.Background()
-	if _, err := st.CreateHost(ctx, &store.Host{Name: "local", Kind: "local"}); err != nil {
+	if err := st.EnsureLocalHost(ctx); err != nil {
 		t.Fatalf("seed host: %v", err)
 	}
 	uid, err := st.CreateUser(ctx, &store.User{

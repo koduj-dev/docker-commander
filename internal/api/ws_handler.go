@@ -1,9 +1,7 @@
 package api
 
 import (
-	"context"
 	"net/http"
-	"time"
 
 	"github.com/coder/websocket"
 
@@ -31,10 +29,11 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		// In dev the frontend runs on a different origin (Vite); allow it.
 		opts.InsecureSkipVerify = true
 	}
-	conn, err := websocket.Accept(w, r, opts)
+	conn, ctx, stop, err := s.acceptWS(w, r, opts)
 	if err != nil {
 		return
 	}
+	defer stop()
 	// Stream frames are gated per channel AND per host against the user's live
 	// RBAC. An unrecognised channel is denied outright (fail closed). The host
 	// comes from the subscribe frame: the WebSocket is the one surface where a
@@ -51,40 +50,18 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return false
 		}
-		if !s.mw.SessionLive(r.Context(), claims) {
+		if !s.mw.SessionLive(ctx, claims) {
 			return false
 		}
-		cur, err := s.store.UserByID(r.Context(), claims.UserID)
+		cur, err := s.store.UserByID(ctx, claims.UserID)
 		if err != nil {
 			return false
 		}
-		return s.checkAccess(r.Context(), cur, section, false, hostID) == nil
+		return s.checkAccess(ctx, cur, section, false, hostID) == nil
 	}
-	// Streams already running are ended too: a periodic liveness check closes
-	// the socket once the session is gone, so a revoked session doesn't keep
-	// receiving logs and stats until the browser happens to reconnect.
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	go func() {
-		t := time.NewTicker(wsSessionRecheck)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				if !s.mw.SessionLive(ctx, claims) {
-					_ = conn.Close(websocket.StatusPolicyViolation, "session ended")
-					return
-				}
-			}
-		}
-	}()
+	// Streams already running end with the session too: acceptWS closes the
+	// socket and cancels ctx once it is over.
 	// Serve blocks until the client disconnects.
 	s.hub.Serve(ctx, conn, allow)
 	_ = conn.CloseNow()
 }
-
-// wsSessionRecheck is how often an open WebSocket re-checks that its session is
-// still live. A var so tests can shorten it.
-var wsSessionRecheck = 30 * time.Second

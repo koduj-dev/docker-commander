@@ -542,6 +542,11 @@ func runServer(shutdownCtx context.Context) error {
 	if err := st.EnsureLocalHost(ctx); err != nil {
 		return err
 	}
+	if warns, err := st.LocalHostWarnings(ctx); err == nil {
+		for _, w := range warns {
+			log.Printf("hosts: %s", w)
+		}
+	}
 
 	secret, err := loadOrCreateJWTSecret(ctx, st)
 	if err != nil {

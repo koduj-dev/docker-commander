@@ -18,12 +18,16 @@ All notable changes to Docker Commander are documented here. The format follows
   with no recorded host is readable only by a caller without host restrictions
   (GHSA-m23g-5jx3-jj3g).
 - **Host 0 is the local host and nothing else.** Requests that don't name a host
-  no longer fall back to another host when the local host was deleted
+  no longer fall back to another host when the local host was deleted. A
+  second local host can't be added, and a local host always uses the default
+  Docker socket (or `DOCKER_HOST`), never an address stored on its row; extra
+  or addressed local rows from an older database are reported at startup
   (GHSA-9cp3-6qrv-wpvq).
 - **Revoked sessions end everywhere.** The MCP sign-in (OAuth consent) page and
-  open live connections now check that the session is still valid, so signing
-  out, revoking a session or changing the password applies there too
-  (GHSA-vxg7-3xw7-pw53).
+  every open live connection (logs and stats, container shells, events, image
+  pulls and pushes) now check that the session is still valid, so signing out,
+  revoking a session, changing the password or the session expiring applies
+  there too (GHSA-vxg7-3xw7-pw53).
 - **Browsing a volume never creates it.** The file browser refuses a volume that
   doesn't exist (GHSA-7jmp-rrpg-9372).
 

@@ -329,6 +329,12 @@ func (s *Server) applyRecoveryBundle(ctx context.Context, m *recoveryManifest, z
 			warnings = append(warnings, fmt.Sprintf("host %q already exists, skipped", rh.Name))
 			continue
 		}
+		if rh.Kind == "local" || rh.Kind == "" {
+			// This instance has its own local host; a bundle's never replaces
+			// or duplicates it (see store.CreateHost).
+			warnings = append(warnings, fmt.Sprintf("local host %q not imported; this instance keeps its own local host", rh.Name))
+			continue
+		}
 		id, err := s.store.CreateHost(ctx, &store.Host{
 			Name: rh.Name, Kind: rh.Kind, Address: rh.Address,
 			TLSCA: rh.TLSCA, TLSCert: rh.TLSCert, TLSKey: rh.TLSKey,

@@ -748,7 +748,11 @@ func (s *Server) handleRenameProject(w http.ResponseWriter, r *http.Request) {
 	// admin who allowed host paths allowed them on the old one. Without this the
 	// opt-in travelled with the project to any host the caller could merely read
 	// (GHSA-j64h-39pj-r6jx).
-	if body.AllowRemoteHostPaths && (!p.AllowRemoteHostPaths || body.HostID != p.HostID) {
+	//
+	// Compared as normalized ids: 0 and the local row's id are the same host,
+	// and saying the same host two ways is not a move.
+	moving := s.store.NormalizeHostID(r.Context(), body.HostID) != s.store.NormalizeHostID(r.Context(), p.HostID)
+	if body.AllowRemoteHostPaths && (!p.AllowRemoteHostPaths || moving) {
 		if err := s.requireHostsPermission(r, body.HostID); err != nil {
 			writeErr(w, http.StatusForbidden, err.Error())
 			return

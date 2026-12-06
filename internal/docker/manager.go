@@ -109,17 +109,15 @@ var ErrNoLocalHost = errors.New("no local Docker host is configured (it was remo
 // any caller scoped to one host could reach whichever remote host happened to be
 // first just by omitting the host (GHSA-9cp3-6qrv-wpvq). Failing is the only
 // answer that keeps "0 is local" true for every check that relies on it.
+//
+// The same row LocalHostID names (lowest id), so every component agrees on
+// which row host 0 is even if an old database holds a stray second local row.
 func (m *Manager) defaultHostID(ctx context.Context) (int64, error) {
-	hosts, err := m.store.ListHosts(ctx)
-	if err != nil {
-		return 0, err
+	id, err := m.store.LocalHostID(ctx)
+	if errors.Is(err, store.ErrNotFound) {
+		return 0, ErrNoLocalHost
 	}
-	for _, h := range hosts {
-		if h.Kind == "local" {
-			return h.ID, nil
-		}
-	}
-	return 0, ErrNoLocalHost
+	return id, err
 }
 
 // ProbeHostKey connects to an SSH host and returns its presented public key
@@ -175,10 +173,14 @@ func buildClient(h *store.Host) (*client.Client, error) {
 	case "local", "":
 		// FromEnv honours DOCKER_HOST/DOCKER_CERT_PATH and otherwise falls
 		// back to the OS default socket (unix socket / windows named pipe).
+		//
+		// A local row's Address is deliberately ignored. Host 0 and the
+		// local row are in every scope, so an address here would let whoever
+		// wrote the row point everyone's unnamed-host requests at their own
+		// daemon (GHSA-9cp3-6qrv-wpvq). Only the operator's own environment
+		// decides where "local" is. Old rows with an address are reported at
+		// startup (store.LocalHostWarnings).
 		opts = append(opts, client.FromEnv)
-		if h.Address != "" {
-			opts = append(opts, client.WithHost(h.Address))
-		}
 
 	case "tcp":
 		if h.Address == "" {

@@ -2,6 +2,7 @@ package docker
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/moby/moby/client"
@@ -39,5 +40,20 @@ func TestPentestHost0_NeverResolvesToARemoteHost(t *testing.T) {
 	local, err := m.defaultHostID(t.Context())
 	if err != nil || local == remoteID {
 		t.Fatalf("with a local row, host 0 must resolve to it: id=%d err=%v", local, err)
+	}
+}
+
+// A local row's Address must never steer the client: host 0 is in every scope,
+// so only the operator's environment (DOCKER_HOST) decides where "local" is.
+// Old databases may hold a local row with an address (GHSA-9cp3-6qrv-wpvq).
+func TestPentestLocalRowAddressIsIgnored(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "")
+	c, err := buildClient(&store.Host{Kind: "local", Address: "tcp://10.255.255.9:2375"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if strings.Contains(c.DaemonHost(), "10.255.255.9") {
+		t.Fatalf("SECURITY: a local row's address steered the client to %s", c.DaemonHost())
 	}
 }

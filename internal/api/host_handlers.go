@@ -41,8 +41,13 @@ func (s *Server) handleCreateHost(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "local":
+		// The local host is built in (store.EnsureLocalHost). A second local
+		// row would be in every caller's scope and could redirect host 0
+		// (GHSA-9cp3-6qrv-wpvq), so it can't be added — by anyone.
+		writeErr(w, http.StatusBadRequest, store.ErrLocalHostReserved.Error())
+		return
 	default:
-		writeErr(w, http.StatusBadRequest, "kind must be local, tcp or ssh")
+		writeErr(w, http.StatusBadRequest, "kind must be tcp or ssh")
 		return
 	}
 

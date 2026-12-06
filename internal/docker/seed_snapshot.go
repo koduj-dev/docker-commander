@@ -148,12 +148,22 @@ func (s *SeedSnapshot) Restore(ctx context.Context) error {
 }
 
 // replaceVolume empties a volume and extracts a saved TAR of it back in.
+//
+// The volume existed when it was snapshotted, but the failed deploy may have
+// removed it (`down -v`, a recreated project). It is created explicitly first:
+// the volume file browser's helper refuses a missing volume rather than let
+// Docker create it implicitly (GHSA-7jmp-rrpg-9372), and that refusal is right
+// for browsing, not for putting a volume back. VolumeCreate with an existing
+// name is a no-op.
 func (m *Manager) replaceVolume(ctx context.Context, hostID int64, volume, tarPath string) error {
-	id, err := m.volumeHelper(ctx, hostID, volume)
+	cli, err := m.Client(ctx, hostID)
 	if err != nil {
 		return err
 	}
-	cli, err := m.Client(ctx, hostID)
+	if _, err := cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: volume}); err != nil {
+		return fmt.Errorf("recreate the volume: %w", err)
+	}
+	id, err := m.volumeHelper(ctx, hostID, volume)
 	if err != nil {
 		return err
 	}

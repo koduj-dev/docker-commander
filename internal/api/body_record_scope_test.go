@@ -42,9 +42,18 @@ var bodyRecordDecision = map[string]string{
 	"userId":        "MCP admin (admin-only prefix); users carry no host",
 	"clientId":      "OAuth client ids: own tokens or admin-only; a client names no host",
 	"authorId":      "response-only field of a maintenance window; never read from a request",
+	// Plural ids.
+	"hostIds": "maintenance windows: checked in the handler (maintenanceWindowHostsAllowed); " +
+		"MCP tokens: narrowing only, the live user check runs on every call; roles: admin-only",
+	"projectIds": "recovery export: an admin-only prefix",
+	"roleIds":    "user administration: an admin-only prefix",
+
+	"containerIds": "response-only field of a bulk pull result; never read from a request",
 }
 
-var recordIDField = regexp.MustCompile(`^[a-z][A-Za-z]*(Id|ID)$`)
+// Singular and plural (`hostIds`). String ids named differently (`name`,
+// `ref`) are out of reach of a naming rule; see the handler-level pentests.
+var recordIDField = regexp.MustCompile(`^[a-z][A-Za-z]*(Id|ID|Ids|IDs)$`)
 
 func TestEveryBodyRecordIDHasAScopeDecision(t *testing.T) {
 	fset := token.NewFileSet()
@@ -186,5 +195,29 @@ func TestCheckAccess_UnnamedHostNeedsAnUnscopedGrant(t *testing.T) {
 	wide, _ := st.UserByID(t.Context(), uid)
 	if err := srv.checkAccess(t.Context(), wide, "dashboard", false, unknownHost); err != nil {
 		t.Errorf("an unscoped grant must reach it: %v", err)
+	}
+}
+
+// PENTEST (GHSA-9cp3-6qrv-wpvq): host creation is authorized against host 0, so
+// any Hosts writer — even one scoped to a single host — reaches it. Adding a
+// local row would redirect host 0, which is in everyone's scope.
+func TestPentestCreateHost_LocalKindRefusedForScopedWriter(t *testing.T) {
+	srv, _, authenticate := recordRouteFixture(t) // Hosts write on host 7 only
+	for _, kind := range []string{"local", ""} {
+		body := `{"name":"aaa","kind":"` + kind + `","address":"tcp://10.255.255.9:2375"}`
+		req := httptest.NewRequest("POST", "/api/hosts", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		authenticate(req)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("SECURITY: creating a host of kind %q → %d, want 400 (%s)", kind, rec.Code, strings.TrimSpace(rec.Body.String()))
+		}
+	}
+	hosts, _ := srv.store.ListHosts(t.Context())
+	for _, h := range hosts {
+		if h.Kind == "local" || h.Name == "aaa" {
+			t.Fatalf("SECURITY: a refused create left a row: %+v", h)
+		}
 	}
 }
