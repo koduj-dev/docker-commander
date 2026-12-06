@@ -22,9 +22,8 @@ import (
 // runs against THAT daemon instead of the local one. That is how the version
 // matrix works: the workflow points it at a pinned docker:NN-dind and this whole
 // file — the app's real Docker surface — becomes the compatibility test for that
-// Engine release. No test needed changing, because host id 0 resolves through
-// Manager.defaultHostID, which falls back to the first host when there is no
-// kind='local' row.
+// Engine release. No test needed changing: DOCKER_HOST points the local row at
+// the pinned daemon, and host id 0 resolves to that row.
 func newManager(t *testing.T) (*Manager, context.Context) {
 	t.Helper()
 	if testing.Short() {
@@ -37,9 +36,16 @@ func newManager(t *testing.T) (*Manager, context.Context) {
 	t.Cleanup(func() { st.Close() })
 	ctx := context.Background()
 	if addr := os.Getenv("DC_COMPAT_DOCKER"); addr != "" {
-		if _, err := st.CreateHost(ctx, &store.Host{
-			Name: "compat", Kind: hostKindFor(addr), Address: addr,
-		}); err != nil {
+		// The suite addresses the daemon as host 0, which means "the local
+		// row" and never falls back to another host, and a local row ignores
+		// any address (GHSA-9cp3-6qrv-wpvq): only DOCKER_HOST decides where
+		// "local" is. The documented setup sets both variables to the pinned
+		// daemon; refuse to run if they disagree, rather than silently test
+		// the workstation's own daemon.
+		if os.Getenv("DOCKER_HOST") != addr {
+			t.Fatalf("DC_COMPAT_DOCKER=%s needs DOCKER_HOST set to the same address (got %q)", addr, os.Getenv("DOCKER_HOST"))
+		}
+		if err := st.EnsureLocalHost(ctx); err != nil {
 			t.Fatal(err)
 		}
 	} else if err := st.EnsureLocalHost(ctx); err != nil {
@@ -51,18 +57,6 @@ func newManager(t *testing.T) (*Manager, context.Context) {
 		t.Skipf("docker daemon not available: %v", err)
 	}
 	return m, ctx
-}
-
-// hostKindFor maps a daemon address to the store's host kind.
-func hostKindFor(addr string) string {
-	switch {
-	case strings.HasPrefix(addr, "ssh://"):
-		return "ssh"
-	case strings.HasPrefix(addr, "tcp://"), strings.HasPrefix(addr, "http://"), strings.HasPrefix(addr, "https://"):
-		return "tcp"
-	default:
-		return "local"
-	}
 }
 
 const testImage = "alpine:latest"

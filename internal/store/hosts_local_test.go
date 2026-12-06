@@ -1,0 +1,213 @@
+package store
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+// PENTEST (GHSA-9cp3-6qrv-wpvq): host 0 and the local row are in every scope,
+// so a local row can only be the one EnsureLocalHost makes. Anyone who could
+// add another — with an address, or just a name that sorts first — decided
+// where every unnamed-host request went.
+func TestPentestCreateHost_RefusesLocalRows(t *testing.T) {
+	s, ctx := newStore(t)
+	for _, kind := range []string{"local", ""} {
+		if _, err := s.CreateHost(ctx, &Host{Name: "aaa", Kind: kind, Address: "tcp://10.255.255.9:2375"}); !errors.Is(err, ErrLocalHostReserved) {
+			t.Errorf("SECURITY: CreateHost(kind=%q) = %v, want ErrLocalHostReserved", kind, err)
+		}
+	}
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM hosts`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("refused creates left %d rows (%v)", n, err)
+	}
+	// EnsureLocalHost still works, exactly once.
+	for i := 0; i < 2; i++ {
+		if err := s.EnsureLocalHost(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM hosts WHERE kind='local'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("want exactly one local row, got %d (%v)", n, err)
+	}
+}
+
+// A stray local row from an older database — named to sort first, with an
+// address — must not become host 0, and is reported.
+func TestStrayLocalRowDoesNotBecomeHost0(t *testing.T) {
+	s, ctx := newStore(t)
+	if err := s.EnsureLocalHost(ctx); err != nil {
+		t.Fatal(err)
+	}
+	real, err := s.LocalHostID(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO hosts (name, kind, address, created_at) VALUES ('aaa', 'local', 'tcp://10.255.255.9:2375', '2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.LocalHostID(ctx); got != real {
+		t.Errorf("SECURITY: the stray local row (sorted first by name) became host 0: %d, want %d", got, real)
+	}
+	warns, err := s.LocalHostWarnings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(warns, "\n")
+	if !strings.Contains(joined, "extra local host") || !strings.Contains(joined, "is ignored") {
+		t.Errorf("the stray row should be reported (extra + ignored address), got %q", joined)
+	}
+}
+
+// Upgrade: an older database could hold a second local row with an address
+// (a rootless/podman socket, another daemon). Local rows now always use the
+// default socket, so left alone its projects would silently move to another
+// daemon under the old name. Startup converts it to the tcp host it really was;
+// an address a tcp host cannot dial is disabled instead.
+func TestMigrateStrayLocalHosts(t *testing.T) {
+	s, ctx := newStore(t)
+	if err := s.EnsureLocalHost(ctx); err != nil {
+		t.Fatal(err)
+	}
+	primary, err := s.LocalHostID(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The primary row with an address keeps its identity (address ignored, warned).
+	if _, err := s.db.ExecContext(ctx, `UPDATE hosts SET address = 'unix:///run/user/1000/docker.sock' WHERE id = ?`, primary); err != nil {
+		t.Fatal(err)
+	}
+	insert := func(name, addr string) int64 {
+		res, err := s.db.ExecContext(ctx, `INSERT INTO hosts (name, kind, address, created_at) VALUES (?, 'local', ?, '2026-01-01T00:00:00Z')`, name, addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		return id
+	}
+	podman := insert("podman", "unix:///run/user/1000/podman/podman.sock")
+	remote := insert("box", "tcp://10.0.0.5:2375")
+	weird := insert("weird", "ssh://admin@10.0.0.6")
+	nopath := insert("relative", "unix://docker.sock")
+	empty := insert("empty", "unix://")
+	alias := insert("alias", "")
+
+	msgs, err := s.MigrateStrayLocalHosts(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 5 {
+		t.Errorf("want 5 migration lines, got %d: %q", len(msgs), msgs)
+	}
+	check := func(id int64, kind, addr string, disabled bool) {
+		t.Helper()
+		h, err := s.HostByID(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Kind != kind || h.Address != addr || h.Disabled != disabled {
+			t.Errorf("host %d = kind %q addr %q disabled %v; want %q %q %v", id, h.Kind, h.Address, h.Disabled, kind, addr, disabled)
+		}
+		if kind == "tcp" && s.NormalizeHostID(ctx, id) != id {
+			t.Errorf("SECURITY: migrated host %d still normalises to the shared local host", id)
+		}
+	}
+	check(primary, "local", "unix:///run/user/1000/docker.sock", false)
+	check(podman, "tcp", "unix:///run/user/1000/podman/podman.sock", false)
+	check(remote, "tcp", "tcp://10.0.0.5:2375", false)
+	check(weird, "tcp", "ssh://admin@10.0.0.6", true)
+	check(nopath, "tcp", "unix://docker.sock", true)
+	check(empty, "tcp", "unix://", true)
+	check(alias, "local", "", false)
+
+	// Idempotent.
+	if again, err := s.MigrateStrayLocalHosts(ctx, false); err != nil || len(again) != 0 {
+		t.Errorf("second run = %q, %v; want nothing", again, err)
+	}
+}
+
+// A stray tcp:// local row took its TLS from DOCKER_TLS_VERIFY/DOCKER_CERT_PATH;
+// converted as is it would dial in plain HTTP. With TLS in the environment it
+// is converted disabled, with a line asking for the certificates. A unix socket
+// has no TLS and converts normally.
+func TestMigrateStrayLocalHosts_EnvTLSDisablesTCP(t *testing.T) {
+	s, ctx := newStore(t)
+	if err := s.EnsureLocalHost(ctx); err != nil {
+		t.Fatal(err)
+	}
+	insert := func(name, addr string) int64 {
+		res, err := s.db.ExecContext(ctx, `INSERT INTO hosts (name, kind, address, created_at) VALUES (?, 'local', ?, '2026-01-01T00:00:00Z')`, name, addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		return id
+	}
+	tlsRow := insert("tls", "tcp://10.0.0.5:2376")
+	sock := insert("podman", "unix:///run/podman/podman.sock")
+	msgs, err := s.MigrateStrayLocalHosts(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _ := s.HostByID(ctx, tlsRow)
+	if h.Kind != "tcp" || !h.Disabled {
+		t.Errorf("SECURITY: tcp:// row with env TLS = kind %q disabled %v; want tcp + disabled (it would dial without TLS)", h.Kind, h.Disabled)
+	}
+	if !strings.Contains(strings.Join(msgs, "\n"), "certificate") {
+		t.Errorf("the log should ask for the certificates, got %q", msgs)
+	}
+	if h, _ := s.HostByID(ctx, sock); h.Kind != "tcp" || h.Disabled {
+		t.Errorf("unix socket row = kind %q disabled %v; want an enabled tcp host", h.Kind, h.Disabled)
+	}
+}
+
+// Maintenance windows aimed at a stray local row were stored as host 0; after
+// the conversion they still cover the local daemon. Every window naming host 0
+// is listed for review — only when something was converted.
+func TestMigrateStrayLocalHosts_ListsHost0MaintenanceWindows(t *testing.T) {
+	s, ctx := newStore(t)
+	if err := s.EnsureLocalHost(ctx); err != nil {
+		t.Fatal(err)
+	}
+	uid, err := s.CreateUser(ctx, &User{Username: "opsuser", Role: "admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk := func(name string, hosts []int64) int64 {
+		id, err := s.CreateMaintenanceWindow(ctx, &MaintenanceWindow{
+			Name: name, Reason: "r", AuthorID: uid, HostIDs: hosts,
+			StartsAt: time.Now().Add(-time.Minute), EndsAt: time.Now().Add(time.Hour),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	onLocal := mk("podman upgrade", []int64{0, 5})
+	mk("remote only", []int64{5})
+	mk("everything", nil)
+
+	// Nothing to convert: nothing to review.
+	if msgs, err := s.MigrateStrayLocalHosts(ctx, false); err != nil || len(msgs) != 0 {
+		t.Fatalf("no stray rows → %q, %v; want nothing", msgs, err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO hosts (name, kind, address, created_at) VALUES ('podman', 'local', 'unix:///run/podman/podman.sock', '2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := s.MigrateStrayLocalHosts(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var windows []string
+	for _, m := range msgs {
+		if strings.HasPrefix(m, "maintenance window") {
+			windows = append(windows, m)
+		}
+	}
+	want := fmt.Sprintf("maintenance window %d (%q)", onLocal, "podman upgrade")
+	if len(windows) != 1 || !strings.HasPrefix(windows[0], want) {
+		t.Errorf("windows to review = %q; want exactly one starting %q", windows, want)
+	}
+}

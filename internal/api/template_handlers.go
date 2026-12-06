@@ -611,8 +611,13 @@ func (s *Server) handleCreateProjectTemplate(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusBadRequest, "name and fromProjectId are required")
 		return
 	}
-	if _, err := s.store.ProjectByID(r.Context(), body.FromProjectID); err != nil {
-		writeErr(w, http.StatusNotFound, "source project not found")
+	// The source project is named in the body, so the permissions middleware —
+	// which checked `projects` against host 0 for this route — never saw its
+	// host. Resolve it through the same scope check every {id} route uses: a
+	// project on a host the caller can't read is "not found", never copied.
+	// Copying only reads the source, so read access to its host is enough; the
+	// write (a new template) was already authorized by the middleware.
+	if _, ok := s.loadProjectByID(w, r, body.FromProjectID, false); !ok {
 		return
 	}
 	files, err := readProjectFilesFromDisk(s.projectRoot(body.FromProjectID))

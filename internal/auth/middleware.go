@@ -2,8 +2,12 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
+	"time"
+
+	"github.com/koduj-dev/docker-commander/internal/store"
 )
 
 // SessionCookie is the name of the httpOnly cookie carrying the session JWT.
@@ -64,20 +68,7 @@ func (m *Middleware) RequireSession(next http.Handler) http.Handler {
 		// token until its TTL runs out — is what lets a stolen session survive the
 		// reset performed precisely to end it.
 		if m.epochs != nil {
-			epoch, err := m.epochs.SessionEpoch(r.Context(), claims.UserID)
-			if err != nil || epoch != claims.Epoch {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-			// And the session itself must still exist. Revoking one from the
-			// profile deletes its row, which is what stops the token — there is
-			// nothing else to stop, since the token is self-contained.
-			//
-			// A token minted before sessions were recorded has no row and is
-			// refused: everyone signs in once after the upgrade, which is the
-			// honest cost of being able to say what is signed in.
-			live, err := m.epochs.SessionExists(r.Context(), claims.ID, claims.UserID)
-			if err != nil || !live {
+			if !m.SessionLive(r.Context(), claims) {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
@@ -88,6 +79,65 @@ func (m *Middleware) RequireSession(next http.Handler) http.Handler {
 		ctx := context.WithValue(r.Context(), claimsKey, claims)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// SessionLive reports whether a parsed session token is still a live session:
+// the account's session epoch matches the token's, and the session row still
+// exists. A JWT is self-contained, so these two reads are the only thing that
+// makes a password change (or a deleted account) and a revocation take effect
+// now rather than whenever the token happens to expire.
+//
+// The epoch check costs one indexed read. The alternative — trusting the token
+// until its TTL runs out — is what lets a stolen session survive the reset
+// performed precisely to end it. And the session itself must still exist:
+// revoking one from the profile deletes its row, which is what stops the token.
+// A token minted before sessions were recorded has no row and is refused:
+// everyone signs in once after the upgrade, which is the honest cost of being
+// able to say what is signed in.
+//
+// Every place that accepts a session cookie outside RequireSession must ask
+// this too. The OAuth consent page didn't, so a revoked session could still
+// mint an MCP token (GHSA-vxg7-3xw7-pw53).
+func (m *Middleware) SessionLive(ctx context.Context, claims *Claims) bool {
+	alive, err := m.SessionState(ctx, claims)
+	return alive && err == nil // a request fails closed on a store error
+}
+
+// SessionState is SessionLive with the two kinds of "no" told apart: alive is
+// false with a nil error when the session is definitively over (expired,
+// revoked, epoch bumped, account gone), and err is non-nil when the store could
+// not answer. A request should refuse either way; a long-lived connection
+// should end on the first and ride out a brief run of the second, rather than
+// cut every open shell on one busy-database moment.
+//
+// It also checks the token's own expiry. A request's token was just parsed, so
+// that is redundant there; a WebSocket keeps the claims it was opened with, and
+// would otherwise outlive its JWT.
+func (m *Middleware) SessionState(ctx context.Context, claims *Claims) (alive bool, err error) {
+	if claims == nil || claims.Kind != KindSession || claims.ID == "" {
+		return false, nil
+	}
+	if claims.ExpiresAt != nil && !time.Now().Before(claims.ExpiresAt.Time) {
+		return false, nil
+	}
+	if m.epochs == nil {
+		return true, nil // no store wired (unit tests of the token layer alone)
+	}
+	epoch, err := m.epochs.SessionEpoch(ctx, claims.UserID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil // the account was deleted
+	}
+	if err != nil {
+		return false, err
+	}
+	if epoch != claims.Epoch {
+		return false, nil
+	}
+	live, err := m.epochs.SessionExists(ctx, claims.ID, claims.UserID)
+	if err != nil {
+		return false, err
+	}
+	return live, nil
 }
 
 // extract pulls and validates the token from the request.

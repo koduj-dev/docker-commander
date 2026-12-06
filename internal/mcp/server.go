@@ -25,6 +25,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -325,6 +326,13 @@ func (h *handler) authorizeExtra(ctx context.Context, re *mcpsdk.RequestExtra, s
 	return h.authorizeCharged(ctx, re, section, write, hostID, write)
 }
 
+// unknownHostID stands for "a host we can't name" — a metrics series recorded
+// without one, say. No host row has this id, so only an unscoped grant (or an
+// admin) on an un-narrowed token passes the host check for it. It is positive on
+// purpose: authorizeCharged maps negative ids to the local daemon, which every
+// scope includes.
+const unknownHostID int64 = math.MaxInt64
+
 // authorizeCharged is authorizeExtra with the rate-limit charge made explicit.
 // charge is only ever true for a write; see recheck for when it is false.
 func (h *handler) authorizeCharged(ctx context.Context, re *mcpsdk.RequestExtra, section string, write bool, hostID int64, charge bool) (*principal, error) {
@@ -332,7 +340,7 @@ func (h *handler) authorizeCharged(ctx context.Context, re *mcpsdk.RequestExtra,
 	// before reaching Docker (a rate limit, a bad argument): an entry with no
 	// host is shown to every reader of the audit log. The local daemon needs no
 	// mark, as it is in every reader's scope anyway.
-	if hostID > 0 {
+	if hostID > 0 && hostID != unknownHostID {
 		docker.RecordHost(ctx, hostID)
 	}
 	p := principalFromExtra(re)

@@ -8,6 +8,34 @@ All notable changes to Docker Commander are documented here. The format follows
 
 ### Security
 
+- **"Save as template" respects host scope.** Copying a project into a template
+  now needs read access to the project's host, like every other way of reading
+  its files (GHSA-2g43-4qpg-xf53).
+- **"Allow host paths" no longer travels with a moved project.** Moving a
+  project to another host with the setting kept on needs write access to Hosts,
+  the same as turning it on (GHSA-j64h-39pj-r6jx).
+- **MCP `list_hosts` lists only hosts the caller may see**, and a metrics series
+  with no recorded host is readable only by a caller without host restrictions
+  (GHSA-m23g-5jx3-jj3g).
+- **Host 0 is the local host and nothing else.** Requests that don't name a host
+  no longer fall back to another host when the local host was deleted. A
+  second local host can't be added, and a local host always uses the default
+  Docker socket (or `DOCKER_HOST`), never an address stored on its row. An
+  extra local host with a `unix://` or `tcp://` address from an older database
+  is converted at startup into a TCP host with that address, so it keeps
+  reaching the same daemon; one with any other address, or a `tcp://` one
+  while Docker TLS settings are in the environment, is converted and disabled.
+  Maintenance windows that cover the local host are listed in the log for
+  review, and an address stored on the local host itself is reported by the
+  diagnostics. Disabling or deleting the local host, which every user shares,
+  needs an admin (GHSA-9cp3-6qrv-wpvq).
+- **Revoked sessions end everywhere.** The MCP sign-in (OAuth consent) page and
+  every open live connection (logs and stats, container shells, events, image
+  pulls and pushes) now check that the session is still valid, so signing out,
+  revoking a session, changing the password or the session expiring applies
+  there too (GHSA-vxg7-3xw7-pw53).
+- **Browsing a volume never creates it.** The file browser refuses a volume that
+  doesn't exist (GHSA-7jmp-rrpg-9372).
 - **Host scope of combined roles.** A user holding a writable role on some hosts
   and a read-only role on others could change things on the read-only hosts too.
   Writes now need a writable grant on the host they target, and a role's
@@ -27,6 +55,9 @@ All notable changes to Docker Commander are documented here. The format follows
 
 ### Fixed
 
+- **A restored seed volume keeps its driver and labels.** When a failed deploy
+  had removed a seeded volume, the restore recreated it as a plain local volume:
+  an NFS or other driver volume came back on local disk, without its labels.
 - **APT publish no longer fails when context-commander releases at the same
   time.** Both projects publish into the shared `koduj-dev/apt` repository. When
   the other one pushed first, our push was refused and the new `.deb` packages

@@ -4,8 +4,16 @@
 
 The Docker daemons Docker Commander talks to. The **local** host exists out of
 the box; add remote ones over SSH or TCP and switch between them in the
-sidebar. Every view and stream binds to the selected host, while the alert
+sidebar. The local host is built in: it can't be added a second time, and it
+always uses the Docker Commander process's own Docker environment (the default
+socket, or `DOCKER_HOST`). If you delete it, requests that don't name a host
+fail until Docker Commander is restarted, which recreates it; they never fall
+back to another host. To stop using the local daemon, disable it instead. Every view and stream binds to the selected host, while the alert
 engine watches all of them.
+
+The local host is shared: every user can reach it whatever hosts their role is
+limited to. Disabling or deleting it therefore needs an **admin** account; a
+Hosts writer limited to some hosts can manage those hosts, not the local one.
 
 ![Hosts](images/hosts.png)
 
@@ -26,6 +34,42 @@ don't: this is exactly what an attack looks like.
 **A server will be offline for a while.** Click the power button on its card to
 **disable** it. The monitor stops trying to reach it, so there are no retries,
 errors or unreachable alerts. Click it again when the server is back.
+
+**After an upgrade a host turned into a TCP host, or was disabled.** Older
+versions let a second *local* host be added with its own address — typically a
+rootless Docker or Podman socket. A local host now always uses the default
+socket, so at startup Docker Commander converts every such extra local host into
+the host it really was:
+
+- an address `unix:///path/to.sock` or `tcp://host:port` → a **TCP** host with
+  the same address, which reaches the same daemon as before;
+- any other address (for example `ssh://…`) → a TCP host that is **disabled**:
+  delete it and add the daemon again with the right type;
+- a `tcp://` address while `DOCKER_TLS_VERIFY` or `DOCKER_CERT_PATH` is set for
+  Docker Commander → a TCP host that is **disabled**. The old local host took
+  its TLS certificates from those variables; a TCP host uses only the
+  certificates stored with it, so converted as is it would connect without TLS.
+  Delete it and add it again with its CA, certificate and key.
+
+Each conversion is written to the log (`hosts: host N (…) was a local host…`).
+A converted host is no longer the shared local host, so users whose role is
+limited to certain hosts need it added to their role to keep seeing it.
+
+**Check your maintenance windows after a conversion.** A maintenance window set
+up for an extra local host was stored as covering *the local host*. After the
+conversion it still silences alerts from the local daemon and no longer covers
+the converted host. Which window was meant for which host can't be recovered,
+so the log lists every window that covers the local host
+(`hosts: maintenance window N (…) covers the local host…`): edit those that
+were meant for the converted host.
+
+An extra local host without an address is left alone: it always meant the
+default socket. An address stored on the built-in local host itself is ignored
+(the local host is always `DOCKER_HOST` or the default socket) and is reported
+in the log and as a warning in the **Local Docker access** check of the Docker
+Commander diagnostics ([Troubleshooting](troubleshooting.md)). If it was a
+different daemon, set `DOCKER_HOST` for Docker Commander, or add it as a TCP
+host with that address.
 
 **Send one host's alerts to a different address.** Type it into **Alert email**
 on the host card and click **Save**. It replaces the global recipient for alerts
