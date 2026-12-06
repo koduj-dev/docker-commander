@@ -6,6 +6,14 @@ All notable changes to Docker Commander are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Routine Go, npm and GitHub Actions dependency updates, among them the Docker
+  client (moby API 1.57), the MCP Go SDK 1.9 and SQLite 1.64. The Topology
+  graph moves to React Flow 13; it keeps its dark theme and the same fit
+  padding. The test-only `ws` package goes to 8.23.1 (GHSA-37g9-w4hg-h9qr, a
+  dev dependency, not in the shipped binary).
+
 ### Fixed
 
 - **APT publish no longer fails when context-commander releases at the same
