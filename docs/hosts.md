@@ -44,14 +44,32 @@ the host it really was:
 - an address `unix:///path/to.sock` or `tcp://host:port` → a **TCP** host with
   the same address, which reaches the same daemon as before;
 - any other address (for example `ssh://…`) → a TCP host that is **disabled**:
-  delete it and add the daemon again with the right type.
+  delete it and add the daemon again with the right type;
+- a `tcp://` address while `DOCKER_TLS_VERIFY` or `DOCKER_CERT_PATH` is set for
+  Docker Commander → a TCP host that is **disabled**. The old local host took
+  its TLS certificates from those variables; a TCP host uses only the
+  certificates stored with it, so converted as is it would connect without TLS.
+  Delete it and add it again with its CA, certificate and key.
 
 Each conversion is written to the log (`hosts: host N (…) was a local host…`).
 A converted host is no longer the shared local host, so users whose role is
-limited to certain hosts need it added to their role to keep seeing it. An extra
-local host without an address, and an address stored on the built-in local host
-itself, are left alone and only reported in the log: both always mean the
-default socket.
+limited to certain hosts need it added to their role to keep seeing it.
+
+**Check your maintenance windows after a conversion.** A maintenance window set
+up for an extra local host was stored as covering *the local host*. After the
+conversion it still silences alerts from the local daemon and no longer covers
+the converted host. Which window was meant for which host can't be recovered,
+so the log lists every window that covers the local host
+(`hosts: maintenance window N (…) covers the local host…`): edit those that
+were meant for the converted host.
+
+An extra local host without an address is left alone: it always meant the
+default socket. An address stored on the built-in local host itself is ignored
+(the local host is always `DOCKER_HOST` or the default socket) and is reported
+in the log and as a warning in the **Local Docker access** check of the Docker
+Commander diagnostics ([Troubleshooting](troubleshooting.md)). If it was a
+different daemon, set `DOCKER_HOST` for Docker Commander, or add it as a TCP
+host with that address.
 
 **Send one host's alerts to a different address.** Type it into **Alert email**
 on the host card and click **Save**. It replaces the global recipient for alerts

@@ -226,10 +226,23 @@ func (s *Store) EnsureLocalHost(ctx context.Context) error {
 //     (it no longer counts as the shared local host every user can see);
 //   - any other address cannot be dialled as a tcp host, so the row becomes
 //     kind 'tcp' AND disabled, shown as disabled on the Hosts page until an
-//     admin re-adds it correctly.
+//     admin re-adds it correctly;
+//   - envTLS says the process environment carries Docker TLS settings
+//     (DOCKER_TLS_VERIFY / DOCKER_CERT_PATH). A local row's client took its TLS
+//     from there, while a tcp host's TLS comes only from its stored PEMs, so a
+//     tcp:// row converted as is would dial the daemon in plain HTTP. It is
+//     disabled instead, for an admin to re-add with its certificates (key files
+//     are not copied into the database behind their back).
 //
-// It returns one line per migrated row, for the startup log. Idempotent.
-func (s *Store) MigrateStrayLocalHosts(ctx context.Context) ([]string, error) {
+// Maintenance windows aimed at a stray local row were stored with host 0 (every
+// local row normalised to it), so they keep covering the real local daemon and
+// no longer cover the converted host. Which ones were meant for it can't be
+// told, so when anything is converted every window naming host 0 is listed for
+// review.
+//
+// It returns one line per migrated row or window to review, for the startup
+// log. Idempotent.
+func (s *Store) MigrateStrayLocalHosts(ctx context.Context, envTLS bool) ([]string, error) {
 	primary, err := s.LocalHostID(ctx)
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
@@ -265,6 +278,13 @@ func (s *Store) MigrateStrayLocalHosts(ctx context.Context) ([]string, error) {
 	}
 	var out []string
 	for _, h := range found {
+		if envTLS && strings.HasPrefix(h.addr, "tcp://") && dialableDockerAddress(h.addr) {
+			if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp', disabled = 1 WHERE id = ?`, h.id); err != nil {
+				return nil, err
+			}
+			out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q, reached with the TLS settings in DOCKER_TLS_VERIFY/DOCKER_CERT_PATH; converted to a tcp host and DISABLED so it is not dialled without TLS — delete it and add it again with its CA, certificate and key", h.id, h.name, h.addr))
+			continue
+		}
 		if dialableDockerAddress(h.addr) {
 			if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp' WHERE id = ?`, h.id); err != nil {
 				return nil, err
@@ -277,7 +297,43 @@ func (s *Store) MigrateStrayLocalHosts(ctx context.Context) ([]string, error) {
 		}
 		out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q, which is not a unix:// or tcp:// URL; converted to a tcp host and DISABLED — delete it and add the daemon again", h.id, h.name, h.addr))
 	}
+	if len(found) > 0 {
+		windows, err := maintenanceWindowsOnHost0(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		for _, w := range windows {
+			out = append(out, fmt.Sprintf("maintenance window %d (%q) covers the local host (host 0); a window set up for a converted host was stored that way, so it still silences the local daemon and not the converted host — review it", w.id, w.name))
+		}
+	}
 	return out, tx.Commit()
+}
+
+type windowRef struct {
+	id   int64
+	name string
+}
+
+// maintenanceWindowsOnHost0 lists the maintenance windows whose host list names
+// host 0. A window with no host list covers every host and is not listed.
+func maintenanceWindowsOnHost0(ctx context.Context, tx *sql.Tx) ([]windowRef, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, name, host_ids FROM maintenance_windows ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []windowRef
+	for rows.Next() {
+		var w windowRef
+		var raw string
+		if err := rows.Scan(&w.id, &w.name, &raw); err != nil {
+			return nil, err
+		}
+		if containsInt64(unmarshalIDs(raw), 0) {
+			out = append(out, w)
+		}
+	}
+	return out, rows.Err()
 }
 
 // dialableDockerAddress reports whether addr is a unix:// socket path or a

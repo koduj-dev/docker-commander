@@ -542,7 +542,7 @@ func runServer(shutdownCtx context.Context) error {
 	if err := st.EnsureLocalHost(ctx); err != nil {
 		return err
 	}
-	migrated, err := st.MigrateStrayLocalHosts(ctx)
+	migrated, err := st.MigrateStrayLocalHosts(ctx, os.Getenv("DOCKER_TLS_VERIFY") != "" || os.Getenv("DOCKER_CERT_PATH") != "")
 	if err != nil {
 		return fmt.Errorf("migrate stray local hosts: %w", err)
 	}

@@ -23,8 +23,11 @@ All notable changes to Docker Commander are documented here. The format follows
   Docker socket (or `DOCKER_HOST`), never an address stored on its row. An
   extra local host with a `unix://` or `tcp://` address from an older database
   is converted at startup into a TCP host with that address, so it keeps
-  reaching the same daemon; one with any other address is converted and
-  disabled. Disabling or deleting the local host, which every user shares,
+  reaching the same daemon; one with any other address, or a `tcp://` one
+  while Docker TLS settings are in the environment, is converted and disabled.
+  Maintenance windows that cover the local host are listed in the log for
+  review, and an address stored on the local host itself is reported by the
+  diagnostics. Disabling or deleting the local host, which every user shares,
   needs an admin (GHSA-9cp3-6qrv-wpvq).
 - **Revoked sessions end everywhere.** The MCP sign-in (OAuth consent) page and
   every open live connection (logs and stats, container shells, events, image
