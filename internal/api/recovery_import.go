@@ -44,11 +44,33 @@ func parseRecoveryBundle(data []byte, pass string) (*recoveryManifest, *zip.Read
 		zipBytes = rest
 	}
 
+	if err := docker.CheckZip(bytes.NewReader(zipBytes), int64(len(zipBytes))); err != nil {
+		if errors.Is(err, docker.ErrArchiveTooManyEntries) {
+			return nil, nil, fmt.Errorf("bundle %w", err)
+		}
+		return nil, nil, errors.New("not a valid bundle archive")
+	}
 	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
 	if err != nil {
 		return nil, nil, errors.New("not a valid bundle archive")
 	}
-	mf, err := zr.Open("manifest.json")
+	// Looked up in zr.File, not with zr.Open: the fs.FS side of archive/zip
+	// first builds an index with a synthetic entry for every path prefix of
+	// every name, which deep names in an uploaded bundle make expensive.
+	var mfEntry *zip.File
+	for _, f := range zr.File {
+		if f.Name != "manifest.json" {
+			continue
+		}
+		if mfEntry != nil {
+			return nil, nil, errors.New("bundle has more than one manifest")
+		}
+		mfEntry = f
+	}
+	if mfEntry == nil {
+		return nil, nil, errors.New("bundle has no manifest")
+	}
+	mf, err := mfEntry.Open()
 	if err != nil {
 		return nil, nil, errors.New("bundle has no manifest")
 	}
@@ -338,7 +360,7 @@ func (s *Server) applyRecoveryBundle(ctx context.Context, m *recoveryManifest, z
 		id, err := s.store.CreateHost(ctx, &store.Host{
 			Name: rh.Name, Kind: rh.Kind, Address: rh.Address,
 			TLSCA: rh.TLSCA, TLSCert: rh.TLSCert, TLSKey: rh.TLSKey,
-			AlertEmail: rh.AlertEmail, Disabled: rh.Disabled,
+			AlertEmail: rh.AlertEmail, Disabled: rh.Disabled, Quarantine: rh.Quarantine, QuarantineCode: rh.QuarantineCode,
 		})
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("host %q could not be created: %s", rh.Name, err))

@@ -135,3 +135,44 @@ func TestGapRestartsTheEscalatingRulesClock(t *testing.T) {
 		t.Errorf("the warning incident should stay open as it was: %+v", states)
 	}
 }
+
+// A poll whose container listing failed has no reading for any container on
+// that host — they are missing from the snapshot altogether, not present with
+// a failed sample. That gap must restart the duration clock too, or the first
+// good poll after an outage fires at once.
+func TestFailedContainerListRestartsTheDurationClock(t *testing.T) {
+	m, st, ctx := newAlertMonitor(t)
+	id := addRule(t, st, ctx, "Memory", "warning", 5, "mem", 0) // durationSec 30
+	cs := busyContainer()
+	m.ready(id, cs.ID) // over the threshold for an hour already
+
+	m.evalResourceRules(ctx, map[string]ContainerStat{}, map[int64]bool{}) // listing failed
+
+	m.evalResourceRules(ctx, snapOf(cs), hostsOf(cs))
+	if evs := events(t, st, ctx); len(evs) != 0 {
+		t.Fatalf("fired on the first reading after the host was unobserved: %+v", evs)
+	}
+}
+
+// The open incident's own clock survives the outage: the next good poll keeps
+// the incident as it is, with no resolve and no second firing.
+func TestFailedContainerListKeepsTheOpenIncident(t *testing.T) {
+	m, st, ctx := newAlertMonitor(t)
+	id := addRule(t, st, ctx, "Memory", "warning", 5, "mem", 0)
+	cs := busyContainer()
+	m.ready(id, cs.ID)
+	m.evalResourceRules(ctx, snapOf(cs), hostsOf(cs))
+	if evs := events(t, st, ctx); len(evs) != 1 {
+		t.Fatalf("setup: want one firing, got %+v", evs)
+	}
+
+	m.evalResourceRules(ctx, map[string]ContainerStat{}, map[int64]bool{})
+	m.evalResourceRules(ctx, snapOf(cs), hostsOf(cs))
+
+	if evs := events(t, st, ctx); len(evs) != 1 {
+		t.Fatalf("an outage must neither resolve nor re-fire the open incident: %+v", evs)
+	}
+	if states, _ := st.ListAlertStates(ctx); len(states) != 1 {
+		t.Fatalf("the incident should still be open: %+v", states)
+	}
+}

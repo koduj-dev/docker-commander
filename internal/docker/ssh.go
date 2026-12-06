@@ -71,8 +71,8 @@ func buildSSHClient(h *store.Host) (*client.Client, io.Closer, error) {
 	// HTTP(S)_PROXY in the environment can't hijack the tunnelled requests.
 	httpClient := &http.Client{
 		Transport: &http.Transport{
-			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-				return tun.dial("unix", remoteDockerSocket)
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return tun.dial(ctx, "unix", remoteDockerSocket)
 			},
 			// A request still running when the client is retired hands its
 			// connection back to the idle pool afterwards, past the
@@ -130,7 +130,23 @@ type sshTunnel struct {
 // can shorten it.
 var sshTunnelGrace = 2 * time.Minute
 
-func (t *sshTunnel) dial(network, addr string) (net.Conn, error) {
+// sshChannelOpenTimeout bounds opening a channel to the remote socket. The
+// handshake deadline does not cover it: a peer that stays connected but stops
+// answering channel opens (a frozen host, a wedged sshd) held every dial — and
+// with it the tunnel's use count, so a retired tunnel never went idle. A var so
+// tests can shorten it.
+var sshChannelOpenTimeout = 20 * time.Second
+
+// errChannelOpenTimeout is returned when the peer did not answer in time; the
+// SSH connection is then closed, as one that stopped answering is presumed dead.
+var errChannelOpenTimeout = errors.New("ssh: the remote host did not answer opening a connection to the Docker socket in time; the SSH connection was closed")
+
+type dialResult struct {
+	conn net.Conn
+	err  error
+}
+
+func (t *sshTunnel) dial(ctx context.Context, network, addr string) (net.Conn, error) {
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
@@ -142,12 +158,70 @@ func (t *sshTunnel) dial(network, addr string) (net.Conn, error) {
 	}
 	t.open++
 	t.mu.Unlock()
-	conn, err := t.c.Dial(network, addr)
-	if err != nil {
+
+	// ssh.Client.Dial takes no context, so it runs on its own and this waits
+	// for whichever comes first: the answer, the caller giving up, or the
+	// channel-open bound.
+	done := make(chan dialResult, 1)
+	go func() {
+		conn, err := t.c.Dial(network, addr)
+		done <- dialResult{conn, err}
+	}()
+	stuck := time.NewTimer(sshChannelOpenTimeout)
+	select {
+	case r := <-done:
+		stuck.Stop()
+		if r.err != nil {
+			t.release()
+			return nil, r.err
+		}
+		return &tunnelConn{Conn: r.conn, t: t}, nil
+	case <-stuck.C:
+		t.breakConn()
+		if r := <-done; r.conn != nil { // the close makes the pending open return
+			_ = r.conn.Close()
+		}
 		t.release()
-		return nil, err
+		return nil, errChannelOpenTimeout
+	case <-ctx.Done():
+		// The caller gave up (a cancelled request, its own deadline). That
+		// alone says nothing about the connection, so it stays; the open
+		// finishes in the background — still under the bound — and gives its
+		// use back.
+		go func() {
+			select {
+			case r := <-done:
+				stuck.Stop()
+				if r.conn != nil {
+					_ = r.conn.Close()
+				}
+			case <-stuck.C:
+				t.breakConn()
+				if r := <-done; r.conn != nil {
+					_ = r.conn.Close()
+				}
+			}
+			t.release()
+		}()
+		return nil, ctx.Err()
 	}
-	return &tunnelConn{Conn: conn, t: t}, nil
+}
+
+// breakConn closes an SSH connection that stopped answering. Every dial
+// waiting on it returns, later dials fail at once, and the manager's health
+// check replaces the client.
+func (t *sshTunnel) breakConn() {
+	t.mu.Lock()
+	already := t.closed
+	t.closed = true
+	if t.timer != nil {
+		t.timer.Stop()
+		t.timer = nil
+	}
+	t.mu.Unlock()
+	if !already {
+		_ = t.c.Close()
+	}
 }
 
 func (t *sshTunnel) release() {

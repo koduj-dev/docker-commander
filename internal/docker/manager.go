@@ -95,6 +95,9 @@ func (m *Manager) Client(ctx context.Context, hostID int64) (*client.Client, err
 	if err != nil {
 		return nil, err
 	}
+	if err := refuseQuarantined(h); err != nil {
+		return nil, err
+	}
 	c, closer, err := m.newClient(h)
 	if err != nil {
 		return nil, err
@@ -121,6 +124,19 @@ func (m *Manager) Client(ctx context.Context, hostID int64) (*client.Client, err
 		m.closers[hostID] = closer
 	}
 	return c, nil
+}
+
+// ErrHostQuarantined refuses any connection to a host whose stored settings are
+// known not to reach its daemon safely (store.Host.Quarantine) — for example a
+// converted local row that relied on TLS from the environment, which as a tcp
+// host would be dialled in plain HTTP.
+var ErrHostQuarantined = errors.New("this host is quarantined")
+
+func refuseQuarantined(h *store.Host) error {
+	if h != nil && h.Quarantine != "" {
+		return fmt.Errorf("%w: %s", ErrHostQuarantined, h.Quarantine)
+	}
+	return nil
 }
 
 // ErrNoLocalHost is returned for host 0 when the store has no local host row
@@ -172,13 +188,17 @@ func (m *Manager) Disconnect(hostID int64) {
 	m.dropLocked(hostID)
 }
 
-// evict drops the cached client for a host whose connection looks dead (the
-// health check's Ping failed). Unlike Disconnect the settings are unchanged, so
-// a dial in flight is still good: on a flapping host, invalidating it would
-// fail every in-flight SSH dial with "host changed".
-func (m *Manager) evict(hostID int64) {
+// evictClient drops the cached client for a host whose connection looks dead
+// (the health check's Ping failed on cli), and only while that is still cli.
+// Unlike Disconnect the settings are unchanged, so a dial in flight is still
+// good: on a flapping host, invalidating it would fail every in-flight SSH
+// dial with "host changed".
+func (m *Manager) evictClient(hostID int64, cli *client.Client) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.clients[hostID] != cli {
+		return
+	}
 	m.dropLocked(hostID)
 }
 

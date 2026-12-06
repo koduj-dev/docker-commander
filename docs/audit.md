@@ -80,7 +80,7 @@ against a username they guessed.
 
 ## Every action, by area
 
-All **185** of them, generated from the source and kept in step with it by a
+All **186** of them, generated from the source and kept in step with it by a
 test: an audited action with no entry here fails the build, and an entry the code
 never writes fails it too. The `auth.*` table above explains the ones worth reading
 when something feels wrong; this is the complete set, for looking up what you found
@@ -110,7 +110,11 @@ in the log.
 
 **Networks** — `network.connect`, `network.create`, `network.disconnect`, `network.prune`, `network.remove`
 
-**Hosts** — `host.create`, `host.delete`, `host.ports.scan`, `host.trust`, `host.update`
+**Hosts** — `host.connection`, `host.create`, `host.delete`, `host.ports.scan`, `host.trust`, `host.update`
+
+A `host.connection` entry is an admin changing a host's address or TLS
+settings. Its detail gives the old and new address, which TLS fields changed
+(never their values) and whether that lifted a quarantine.
 
 **Diagnostics** — `diagnostics.run`
 

@@ -260,6 +260,16 @@ func (s *Server) handleImportProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "could not read upload")
 		return
 	}
+	// The directory is sized up before zip.NewReader allocates a record per
+	// entry: 32 MiB holds ~700,000 empty ones.
+	if err := docker.CheckZip(bytes.NewReader(data), int64(len(data))); err != nil {
+		if errors.Is(err, docker.ErrArchiveTooManyEntries) {
+			writeErr(w, http.StatusRequestEntityTooLarge, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadRequest, "not a valid .zip archive")
+		return
+	}
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "not a valid .zip archive")

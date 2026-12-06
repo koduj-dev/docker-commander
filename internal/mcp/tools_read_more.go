@@ -150,13 +150,15 @@ type metricsHistoryOut struct {
 	Points []metricsPoint `json:"points"`
 }
 
-// metricsHistory authorises against the host the samples were recorded from. The
+// metricsHistory authorises a "containers" read — container data, the same
+// section the REST history endpoint checks — against the host the samples were
+// recorded from. The
 // series is keyed by container id alone, so without this, knowing an id would be
 // enough to read a container's CPU/memory history from a host outside the
 // caller's scope. A container with no recorded host is unknown, not local.
 func (h *handler) metricsHistory(ctx context.Context, req *mcpsdk.CallToolRequest, in metricsHistoryInput) (*mcpsdk.CallToolResult, metricsHistoryOut, error) {
 	if h.deps.History == nil {
-		if _, err := h.authorize(ctx, req, "dashboard", false, 0); err != nil {
+		if _, err := h.authorize(ctx, req, "containers", false, 0); err != nil {
 			return nil, metricsHistoryOut{}, err
 		}
 		return nil, metricsHistoryOut{}, errors.New("metrics history is not available")
@@ -168,11 +170,11 @@ func (h *handler) metricsHistory(ctx context.Context, req *mcpsdk.CallToolReques
 	if !known {
 		// Reachable only by a caller with no host restriction. This used to be
 		// -1, which authorizeCharged normalises to 0 — the local daemon, which
-		// every scope includes — so any dashboard reader could read a host-less
+		// every scope includes — so any containers reader could read a host-less
 		// series (GHSA-m23g-5jx3-jj3g).
 		hostID = unknownHostID
 	}
-	if _, err := h.authorize(ctx, req, "dashboard", false, hostID); err != nil {
+	if _, err := h.authorize(ctx, req, "containers", false, hostID); err != nil {
 		return nil, metricsHistoryOut{}, err
 	}
 	window, ok := rangeWindows[in.Range]

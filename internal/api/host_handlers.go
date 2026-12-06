@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -36,7 +37,18 @@ func (s *Server) handleCreateHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch b.Kind {
-	case "tcp", "ssh":
+	case "tcp":
+		// The same rules as editing one: a valid address without credentials,
+		// query or fragment, and TLS settings that parse and fit it.
+		if err := store.ValidateTCPAddress(b.Address); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := store.ValidateTLSSettings(b.Address, b.TLSCA, b.TLSCert, b.TLSKey); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	case "ssh":
 		if b.Address == "" {
 			writeErr(w, http.StatusBadRequest, "address is required for tcp/ssh hosts")
 			return
@@ -117,8 +129,10 @@ func (s *Server) callerIsAdmin(r *http.Request) bool {
 	return err == nil && u.IsAdmin()
 }
 
-// handleUpdateHost updates a host's per-host alert email override and/or its
-// disabled flag (fields are optional — only those present are changed).
+// handleUpdateHost updates a host's per-host alert email override, its
+// disabled flag and/or, for a tcp host, its connection settings (address and
+// TLS CA, certificate and key). Fields are optional — only those present are
+// changed — and everything is validated first and written in one transaction.
 func (s *Server) handleUpdateHost(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.scopedHostID(w, r, true)
 	if !ok {
@@ -127,33 +141,89 @@ func (s *Server) handleUpdateHost(w http.ResponseWriter, r *http.Request) {
 	var b struct {
 		AlertEmail *string `json:"alertEmail"`
 		Disabled   *bool   `json:"disabled"`
+		Address    *string `json:"address"`
+		TLSCA      *string `json:"tlsCa"`
+		TLSCert    *string `json:"tlsCert"`
+		TLSKey     *string `json:"tlsKey"`
 	}
 	if err := decodeJSON(r, &b); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid body")
 		return
 	}
-	if b.AlertEmail != nil {
-		if err := s.store.SetHostAlertEmail(r.Context(), id, *b.AlertEmail); err != nil {
-			writeErr(w, http.StatusInternalServerError, "could not update host")
+	upd := store.HostUpdate{AlertEmail: b.AlertEmail, Disabled: b.Disabled}
+	if b.Address != nil || b.TLSCA != nil || b.TLSCert != nil || b.TLSKey != nil {
+		// Admin only. Repointing a host keeps its id, so every project on it,
+		// and every user's deploys there, follow the new address: a non-admin
+		// could aim it at their own daemon and collect other users' deploy
+		// secrets and registry credentials, or drop its TLS. Hosts write — even
+		// on every host — is not enough for that.
+		if !s.callerIsAdmin(r) {
+			writeErr(w, http.StatusForbidden, "only an admin can change a host's connection settings")
 			return
 		}
+		// Merged with the current row, validated and written inside the
+		// store's transaction.
+		upd.Connection = &store.ConnectionPatch{Address: b.Address, TLSCA: b.TLSCA, TLSCert: b.TLSCert, TLSKey: b.TLSKey}
+	}
+	res, err := s.store.UpdateHost(r.Context(), id, upd)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "host not found")
+		return
+	case errors.Is(err, store.ErrNotTCPHost), errors.Is(err, store.ErrInvalidConnection):
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	case err != nil:
+		writeErr(w, http.StatusInternalServerError, "could not update host")
+		return
+	}
+	if upd.Connection != nil || b.Disabled != nil {
+		// A cached client still points at the old address or certificates, or
+		// keeps hitting a host just disabled (the monitor stops watching it on
+		// its next reconcile).
+		s.docker.Disconnect(id)
+	}
+	if upd.Connection != nil {
+		s.auditOn(r, id, "host.connection", chi.URLParam(r, "id"), connectionAuditDetail(res))
+	}
+	if b.AlertEmail != nil {
 		s.auditOn(r, hostIDParam(r), "host.update", chi.URLParam(r, "id"), *b.AlertEmail)
 	}
 	if b.Disabled != nil {
-		if err := s.store.SetHostDisabled(r.Context(), id, *b.Disabled); err != nil {
-			writeErr(w, http.StatusInternalServerError, "could not update host")
-			return
-		}
-		// Drop the cached client/SSH connection so nothing keeps hitting a
-		// disabled host; the monitor stops watching it on its next reconcile.
-		s.docker.Disconnect(id)
 		action := "host.enable"
 		if *b.Disabled {
 			action = "host.disable"
 		}
 		s.auditOn(r, id, action, chi.URLParam(r, "id"), "")
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	// The remaining quarantine reason (empty when none) and whether this edit
+	// lifted it, so an edit that did not lift is visible to the caller.
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "quarantine": res.Quarantine, "lifted": res.Lifted})
+}
+
+// connectionAuditDetail says what a connection edit changed: the old and new
+// address (without any user/password an old row may hold), which TLS fields
+// changed (never their values) and whether a quarantine was lifted.
+func connectionAuditDetail(res store.HostUpdateResult) string {
+	d := "address " + store.RedactAddress(res.Old.Address) + " -> " + store.RedactAddress(res.New.Address)
+	var tls []string
+	for _, f := range []struct {
+		name     string
+		was, now string
+	}{{"ca", res.Old.TLSCA, res.New.TLSCA}, {"cert", res.Old.TLSCert, res.New.TLSCert}, {"key", res.Old.TLSKey, res.New.TLSKey}} {
+		if f.was != f.now {
+			tls = append(tls, f.name)
+		}
+	}
+	if len(tls) > 0 {
+		d += "; TLS changed: " + strings.Join(tls, ", ")
+	} else {
+		d += "; TLS unchanged"
+	}
+	if res.Lifted {
+		d += "; quarantine lifted"
+	}
+	return d
 }
 
 func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request) {

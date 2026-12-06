@@ -8,6 +8,7 @@ import (
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/koduj-dev/docker-commander/internal/docker"
+	"github.com/koduj-dev/docker-commander/internal/store"
 )
 
 // registerReadTools installs the read-only allowlist. Every tool is gated by a
@@ -131,8 +132,14 @@ func (h *handler) listHosts(ctx context.Context, req *mcpsdk.CallToolRequest, _ 
 		if p.narrowed("hosts", false, id) != nil || h.deps.CheckAccess(ctx, p.user, "hosts", false, id) != nil {
 			continue
 		}
+		// A legacy address may carry a user and password; leave them out, as
+		// the REST host list does (an ssh address is user@host by design).
+		addr := ho.Address
+		if ho.Kind != "ssh" {
+			addr = store.RedactAddress(addr)
+		}
 		out.Hosts = append(out.Hosts, hostBrief{
-			ID: ho.ID, Name: ho.Name, Kind: ho.Kind, Address: ho.Address, Disabled: ho.Disabled,
+			ID: ho.ID, Name: ho.Name, Kind: ho.Kind, Address: addr, Disabled: ho.Disabled,
 		})
 	}
 	return nil, out, nil

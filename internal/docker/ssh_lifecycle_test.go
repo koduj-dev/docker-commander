@@ -163,14 +163,14 @@ func TestSSHTunnelClosesWhenRetiredAndDrained(t *testing.T) {
 		if !eventually(t, func() bool { return f.closed.Load() == 1 }) {
 			t.Fatalf("an idle retired tunnel must close its SSH connection, closed=%d", f.closed.Load())
 		}
-		if _, err := tun.dial("unix", "/x"); err == nil {
+		if _, err := tun.dial(context.Background(), "unix", "/x"); err == nil {
 			t.Error("dialing a closed tunnel should fail")
 		}
 	})
 	t.Run("in use", func(t *testing.T) {
 		f := &fakeSSH{}
 		tun := &sshTunnel{c: f}
-		conn, err := tun.dial("unix", "/x")
+		conn, err := tun.dial(context.Background(), "unix", "/x")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -197,7 +197,7 @@ func TestRetiredTunnelStaysUsableDuringTheGracePeriod(t *testing.T) {
 	tun := &sshTunnel{c: f}
 	_ = tun.Close() // evicted while idle, between two calls of an operation
 	time.Sleep(50 * time.Millisecond)
-	conn, err := tun.dial("unix", "/x")
+	conn, err := tun.dial(context.Background(), "unix", "/x")
 	if err != nil {
 		t.Fatalf("the evicted client's next call failed: %v", err)
 	}
@@ -532,7 +532,15 @@ func TestHealthEvictionDoesNotInvalidateAnInFlightDial(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { _, err := m.sshClientFor(id, h); done <- err }()
 	<-dialing
-	m.evict(id) // what Ping does on failure
+	// What a failed Ping does: drop the client it pinged.
+	pinged, err := client.New(client.WithHost("tcp://127.0.0.1:1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	m.clients[id] = pinged
+	m.mu.Unlock()
+	m.evictClient(id, pinged)
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatal(err)

@@ -430,6 +430,57 @@ func TestRecoveryExportImport_DisabledHostRoundTrip(t *testing.T) {
 	}
 }
 
+// Codex review 2026-12-06 follow-up: the bundle dropped Host.Quarantine, so a
+// quarantined host came back from a recovery import as one Docker Commander
+// dials. A bundle without the field (older exports) imports with none.
+func TestRecoveryExportImport_QuarantineRoundTrip(t *testing.T) {
+	srv, admin := newRecoveryServer(t)
+	ctx := context.Background()
+	if _, err := srv.store.CreateHost(ctx, &store.Host{Name: "q", Kind: "tcp", Address: "tcp://10.0.0.9:2376", Disabled: true, Quarantine: "needs its certificates", QuarantineCode: store.QuarantineNoTLS}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.store.CreateHost(ctx, &store.Host{Name: "fine", Kind: "tcp", Address: "tcp://10.0.0.8:2375"}); err != nil {
+		t.Fatal(err)
+	}
+	w := exportRecoveryRequest(srv, admin, `{}`, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("export status = %d: %s", w.Code, w.Body.String())
+	}
+	dst, dstAdmin := newRecoveryServer(t)
+	if iw := importRecoveryRequest(dst, dstAdmin, w.Body.Bytes(), "", ""); iw.Code != http.StatusOK {
+		t.Fatalf("import status = %d: %s", iw.Code, iw.Body.String())
+	}
+	hosts, err := dst.store.ListHosts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for _, h := range hosts {
+		switch h.Name {
+		case "q":
+			seen++
+			if h.Quarantine != "needs its certificates" {
+				t.Errorf("SECURITY: a quarantined host was restored as %q (dialable)", h.Quarantine)
+			}
+			if h.QuarantineCode != store.QuarantineNoTLS {
+				t.Errorf("quarantine code restored as %q; an edit could then lift it without real TLS", h.QuarantineCode)
+			}
+		case "fine":
+			seen++
+			if h.Quarantine != "" {
+				t.Errorf("a host without quarantine came back quarantined: %q", h.Quarantine)
+			}
+		}
+	}
+	if seen != 2 {
+		t.Fatalf("imported %d of 2 hosts", seen)
+	}
+	var rh recoveryHost
+	if err := json.Unmarshal([]byte(`{"name":"old","kind":"tcp","address":"tcp://h:1","disabled":false}`), &rh); err != nil || rh.Quarantine != "" {
+		t.Errorf("an older bundle's host = %+v, %v; want no quarantine", rh, err)
+	}
+}
+
 // TestRecoveryExportImport_PerRuleEmailsRoundTrip: portableRule (shared with
 // alert_portability.go's own, narrower export) has no Emails field — the
 // recovery bundle's own recoveryAlertRule wrapper must carry it through, or

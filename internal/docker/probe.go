@@ -252,6 +252,9 @@ func (m *Manager) sshClientFor(hostID int64, h *store.Host) (*ssh.Client, error)
 	} else if errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
+	if err := refuseQuarantined(h); err != nil {
+		return nil, err
+	}
 	c, err := m.dialSSH(h)
 	if err != nil {
 		return nil, err

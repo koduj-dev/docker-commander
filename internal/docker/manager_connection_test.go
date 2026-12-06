@@ -228,3 +228,50 @@ func TestConcurrentClientCallsShareOneConnection(t *testing.T) {
 	t.Logf("builders that ran: %d (racing callers may build more than one; only one is kept)", built)
 	mu.Unlock()
 }
+
+// A ping that outlives its client (the host was edited, or an earlier sweep
+// already evicted it) must not, by failing late, throw away the replacement
+// client that is connected by then.
+func TestLatePingFailureKeepsTheReplacementClient(t *testing.T) {
+	arrived, fail := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		first := false
+		once.Do(func() { first = true })
+		if first {
+			close(arrived)
+		}
+		<-fail // every request of the old client's ping fails, after a delay
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	m, id := managerFixture(t, "tcp://"+strings.TrimPrefix(srv.URL, "http://"))
+
+	if _, err := m.Client(t.Context(), id); err != nil {
+		t.Fatal(err)
+	}
+	pinged := make(chan error, 1)
+	go func() { pinged <- m.Ping(t.Context(), id) }()
+	<-arrived
+	m.Disconnect(id) // the host is edited while the ping hangs
+	replacement, err := m.Client(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(fail)
+	if err := <-pinged; err == nil {
+		t.Fatal("the old client's ping should fail")
+	}
+	m.mu.Lock()
+	cached := m.clients[id]
+	m.mu.Unlock()
+	if cached != replacement {
+		t.Fatal("a late ping failure of the old client evicted its replacement")
+	}
+}

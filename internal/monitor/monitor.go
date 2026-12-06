@@ -132,10 +132,12 @@ func (m *Monitor) monitoredHosts(ctx context.Context) []store.Host {
 		return []store.Host{{ID: 0, Name: "local"}}
 	}
 	// Skip hosts the operator has disabled — the monitor stops watching events
-	// and sampling stats for them (e.g. a laptop that's offline).
+	// and sampling stats for them (e.g. a laptop that's offline) — and
+	// quarantined ones, which are refused every connection anyway: watching
+	// them would only raise "unreachable" alerts, even after one is enabled.
 	out := make([]store.Host, 0, len(hosts))
 	for _, h := range hosts {
-		if !h.Disabled {
+		if !h.Disabled && h.Quarantine == "" {
 			out = append(out, h)
 		}
 	}
@@ -435,6 +437,8 @@ func (m *Monitor) evalResourceRules(ctx context.Context, snap map[string]Contain
 	// found fine", and resolving here would turn one ongoing incident into a
 	// resolve/fire pair every time a single poll couldn't read the metric.
 	unmeasured := map[string]bool{}
+	// Duration clocks this poll looked at; the rest are swept below.
+	seen := map[string]bool{}
 
 	for _, r := range rules {
 		if !r.Enabled || r.Type != "resource" {
@@ -450,6 +454,7 @@ func (m *Monitor) evalResourceRules(ctx context.Context, snap map[string]Contain
 			}
 			val, ok := cs.metric(cfg.Metric)
 			key := ruleKey(r.ID, cs.ID)
+			seen[key] = true
 			if !ok {
 				ck := stateKey(cs.HostID, cs.ID, cfg.metricKey())
 				unmeasured[ck] = true
@@ -486,6 +491,22 @@ func (m *Monitor) evalResourceRules(ctx context.Context, snap map[string]Contain
 			winners[ck] = candidate{rule: r, cfg: cfg, stat: cs, value: val}
 		}
 	}
+
+	// A clock nobody looked at this poll had no reading either: the host's
+	// container list failed (its containers are missing from snap altogether),
+	// or the container stopped or went away. Like a failed sample (#389) that
+	// breaks the run of observed readings, except for the rule whose incident
+	// is open, which keeps its clock so the next good poll does not resolve it.
+	openRule := make(map[string]bool, len(states))
+	for _, st := range states {
+		openRule[ruleKey(st.RuleID, st.ContainerID)] = true
+	}
+	m.overSince.Range(func(k, _ any) bool {
+		if key := k.(string); !seen[key] && !openRule[key] {
+			m.overSince.Delete(key)
+		}
+		return true
+	})
 
 	now := time.Now()
 	for ck, c := range winners {

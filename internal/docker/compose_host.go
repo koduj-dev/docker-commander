@@ -24,6 +24,9 @@ import (
 // that client verify against the pinned key only (#397).
 func ComposeHostEnv(h *store.Host) (env []string, cleanup func(), err error) {
 	noop := func() {}
+	if err := refuseQuarantined(h); err != nil {
+		return nil, noop, err
+	}
 	if h == nil || h.Kind == "" || h.Kind == "local" {
 		return nil, noop, nil
 	}
@@ -95,6 +98,33 @@ func writeTLSCerts(h *store.Host) (string, error) {
 	return dir, nil
 }
 
+// pinnedTrustOptions are the ssh options, after UserKnownHostsFile, that leave
+// the pinned key as the ONLY source of trust. Options given on the command line
+// beat ~/.ssh/config and /etc/ssh/ssh_config, which could otherwise add trust
+// (VerifyHostKeyDNS, KnownHostsCommand), skip verification altogether by
+// reusing an existing multiplexed connection (ControlMaster/ControlPath), or
+// write learned keys somewhere (UpdateHostKeys).
+func pinnedTrustOptions(realSSH string) string {
+	opts := "-o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes" +
+		" -o VerifyHostKeyDNS=no -o CheckHostIP=no -o UpdateHostKeys=no" +
+		" -o ControlMaster=no -o ControlPath=none"
+	// KnownHostsCommand is OpenSSH 8.5+; an older ssh refuses the unknown
+	// option and would fail every deploy. Not IgnoreUnknown either: given here
+	// it would replace the user's own IgnoreUnknown and break their config.
+	// An ssh that doesn't know the option can't run a known-hosts command.
+	if sshSupportsOption(realSSH, "KnownHostsCommand=none") {
+		opts += " -o KnownHostsCommand=none"
+	}
+	return opts
+}
+
+// sshSupportsOption reports whether this ssh client accepts an -o option,
+// asking it to print its configuration (-G, no connection) with no config file.
+// A variable so tests can stand in for a client of either age.
+var sshSupportsOption = func(realSSH, opt string) bool {
+	return exec.Command(realSSH, "-G", "-F", "/dev/null", "-o", opt, "dc.invalid").Run() == nil
+}
+
 // pinnedSSHWrapper writes a private 0700 temp dir holding a known_hosts file
 // with the host's pinned key and an `ssh` wrapper that runs the real ssh with
 // only that file as its trust store. The docker CLI resolves `ssh` from PATH,
@@ -122,8 +152,7 @@ func pinnedSSHWrapper(h *store.Host) (string, error) {
 	// Line normalizes the address to the "[host]:port" form OpenSSH matches.
 	line := knownhosts.Line([]string{hostPort}, key) + "\n"
 	script := "#!/bin/sh\nexec " + shellQuote(realSSH) +
-		" -o UserKnownHostsFile=" + shellQuote(kh) +
-		" -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes \"$@\"\n"
+		" -o UserKnownHostsFile=" + shellQuote(kh) + " " + pinnedTrustOptions(realSSH) + " \"$@\"\n"
 	if err := os.WriteFile(kh, []byte(line), 0o600); err != nil {
 		_ = os.RemoveAll(dir)
 		return "", err

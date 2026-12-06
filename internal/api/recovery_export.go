@@ -228,7 +228,7 @@ func (s *Server) recoveryHosts(ctx context.Context, includeSecrets bool) ([]reco
 		rh := recoveryHost{
 			Name: h.Name, Kind: h.Kind, Address: h.Address,
 			TLSCA: h.TLSCA, TLSCert: h.TLSCert, HostKey: h.HostKey,
-			AlertEmail: h.AlertEmail, Disabled: h.Disabled,
+			AlertEmail: h.AlertEmail, Disabled: h.Disabled, Quarantine: h.Quarantine, QuarantineCode: h.QuarantineCode,
 		}
 		if includeSecrets {
 			rh.TLSKey = h.TLSKey // store.ListHosts already returns this decrypted
