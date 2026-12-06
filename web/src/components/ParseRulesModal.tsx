@@ -6,6 +6,8 @@ import type { ParseRule } from "../lib/types";
 import { compileRule, groupNames } from "../lib/parse";
 import { PARSE_PRESETS } from "../lib/parsePresets";
 import { useDialogs } from "./Dialog";
+import { errorMessage } from "../lib/errors";
+import { InstanceWideNotice, useInstanceWideBlocked } from "./InstanceWide";
 
 // ParseRulesModal manages saved log-parsing rules: list, delete, and add with a
 // live validation/preview against a sample line.
@@ -16,6 +18,7 @@ export function ParseRulesModal({ sample, onClose, onChanged }: { sample: string
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const dialogs = useDialogs();
+  const blocked = useInstanceWideBlocked("logs");
 
   const load = useCallback(() => { api.parseRules().then(setRules).catch(() => setRules([])); }, []);
   useEffect(() => load(), [load]);
@@ -34,14 +37,20 @@ export function ParseRulesModal({ sample, onClose, onChanged }: { sample: string
       await api.createParseRule(name.trim(), pattern);
       setName(""); setPattern("");
       load(); onChanged();
-    } catch {
-      setErr("could not save rule");
+    } catch (e) {
+      setErr(errorMessage(e, "could not save rule"));
     } finally { setBusy(false); }
   };
 
   const del = async (r: ParseRule) => {
     if (!(await dialogs.confirm({ title: "Delete parse rule", message: <>Delete the rule <code className="font-mono text-text">{r.name}</code>?</>, danger: true, confirmLabel: "Delete" }))) return;
-    await api.deleteParseRule(r.id); load(); onChanged();
+    setErr("");
+    try {
+      await api.deleteParseRule(r.id);
+    } catch (e) {
+      setErr(errorMessage(e, "could not delete rule"));
+    }
+    load(); onChanged();
   };
 
   return (
@@ -52,13 +61,14 @@ export function ParseRulesModal({ sample, onClose, onChanged }: { sample: string
           <button className="btn-ghost px-2 py-1.5 ml-auto" onClick={onClose}><X className="h-4 w-4" /></button>
         </div>
         <div className="p-4 space-y-4 overflow-auto">
+          {blocked && <InstanceWideNotice section="logs" />}
           {rules && rules.length > 0 && (
             <div className="space-y-1">
               {rules.map((r) => (
                 <div key={r.id} className="flex items-center gap-2 text-sm bg-panel2 rounded-md px-3 py-2">
                   <span className="font-medium">{r.name}</span>
                   <code className="text-xs text-muted font-mono truncate flex-1">{r.pattern}</code>
-                  <button className="btn-ghost px-1.5 py-1 text-danger" onClick={() => del(r)}><Trash2 className="h-3.5 w-3.5" /></button>
+                  {!blocked && <button className="btn-ghost px-1.5 py-1 text-danger" title="Delete" onClick={() => del(r)}><Trash2 className="h-3.5 w-3.5" /></button>}
                 </div>
               ))}
             </div>
@@ -111,7 +121,7 @@ export function ParseRulesModal({ sample, onClose, onChanged }: { sample: string
             )}
             {err && <p className="text-sm text-danger">{err}</p>}
             <div className="flex justify-end">
-              <button className="btn-primary" disabled={busy || !name.trim() || !pattern.trim()}>
+              <button className="btn-primary" disabled={blocked || busy || !name.trim() || !pattern.trim()}>
                 {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />} Add rule
               </button>
             </div>

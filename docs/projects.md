@@ -191,7 +191,7 @@ On a compose file, two more buttons appear:
 | **Deploy / Redeploy** | `docker compose up -d --build` with the selected profiles, **on the target host**. Redeploy re-applies after edits. The combined output is shown. Private images are pulled with the credentials stored under [Registries](registries.md#deploys), on any target host. |
 | **Preview** | Compares the files with what is running, per service, and flags changes that recreate a container. |
 | **History** | Every successful deploy as a revision: time, author, profiles, images. **Diff vs current** or **Restore**. |
-| **Down** | `docker compose down` on the target host. Available once deployed. |
+| **Down** | `docker compose down` on the target host, after a confirmation: it removes every container and network of the project (named volumes and files stay). Available once deployed. |
 | **Settings** | Display name, **target host** and, for a remote host, **Allow host paths**. Changing a deployed project's host adds **Bring it down on … first**. The slug (the Compose project name) stays fixed, so deployments remain stable. |
 | **Delete** | Refused while deployed; it offers to bring the project down first. Deleting the last file offers to delete the empty project. |
 
@@ -388,8 +388,11 @@ A read grant lists secret names; adding, replacing or deleting a secret, or
 changing a mapping, needs a write grant. There is no separate secrets
 permission. Choosing a remote host, and deploying, bringing down or restoring
 a project there, also needs read access to **Hosts** for that host. **Allow
-host paths** needs write access to **Hosts**. See
-[Users & roles](users.md).
+host paths** needs write access to **Hosts** on the target host, also to keep it
+on while moving the project to another host. Settings warns before you save
+when your access doesn't cover that, and the refusal says to untick **Allow host
+paths** or ask an admin. Moving a project to the local daemon turns the setting
+off. See [Users & roles](users.md).
 
 Deploying is full trust in the server: a compose file can run a privileged
 container on the local daemon, which every role can reach. See the note under

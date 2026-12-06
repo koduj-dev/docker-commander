@@ -12,6 +12,7 @@ import { useDialogs } from "../components/Dialog";
 import { LayerRow } from "./Images";
 import { useDockerEventTick } from "../lib/dockerEvents";
 import { useLatestRequest } from "../lib/latestRequest";
+import { errorMessage } from "../lib/errors";
 
 const CONTAINER_STATUSES: StatusOption<ContainerSummary>[] = [
   { value: "all", label: "All states" },
@@ -84,6 +85,11 @@ export function ContainerTable({ runningOnly = false, withControls = false, refr
     setBusyId(id);
     try {
       await api.containerAction(id, action);
+    } catch (e) {
+      // e.g. Start failing with "port is already allocated" (#391).
+      await dialogs.alert({ title: `Could not ${action} the container`, message: errorMessage(e) });
+    }
+    try {
       await load();
     } finally {
       setBusyId(null);

@@ -145,6 +145,13 @@ What you can reach, computed from your grants: a row per section with what you
 may do, on which hosts, and *which grant said so* (your own account, a named
 role, or both). It answers "why can I see this?" and, more often, "why can't I?".
 
+**You can** is *view only*, *view and change* (on every host the grant reaches),
+or *change on local + N host(s), view elsewhere* when a role lets you change
+things only on some hosts. Records that apply to every host (alert rules, log
+parsing rules, project templates, service blocks, compose fragments, registries,
+adding a host) need *view and change*; with less, their **New …** actions are
+disabled with a note saying why.
+
 For an **admin** it says so plainly. Admin is not a role or a grant: it bypasses
 the permission system, so there is nothing to compute. Every section, read and
 write, on every host, plus administration.

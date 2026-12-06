@@ -147,3 +147,21 @@ describe("Alerts feed: condition summary on the opening row", () => {
     expect(text).toMatch(/Repeats\s*1 — last/);
   });
 });
+
+// #400: a filter change and the alert poll both reload the feed, and nothing
+// stopped a slow answer for the OLD filters from landing after the new one.
+describe("Alerts feed: out-of-order answers", () => {
+  it("keeps the newest request's rows when an older one answers last", async () => {
+    let slow: (v: unknown) => void = () => {};
+    vi.mocked(api.alerts)
+      .mockReturnValueOnce(new Promise((res) => { slow = res; }) as never)
+      .mockResolvedValueOnce({ events: [{ ...row(7, "firing"), containerName: "fresh-one" }], total: 1, unread: 0, outstanding: 0 } as never);
+    const box = [...container.querySelectorAll("label")].find((l) => l.textContent?.includes("Show repeats"))!.querySelector("input") as HTMLInputElement;
+    await act(async () => box.click()); // request A (slow), for showRepeats=true
+    await act(async () => box.click()); // request B (fast), for showRepeats=false
+    expect(container.textContent).toContain("fresh-one");
+    await act(async () => slow({ events: [{ ...row(8, "firing"), containerName: "stale-one" }], total: 1, unread: 0, outstanding: 0 }));
+    expect(container.textContent).toContain("fresh-one");
+    expect(container.textContent).not.toContain("stale-one");
+  });
+});

@@ -9,6 +9,7 @@ import { PageHeader } from "../layout/Shell";
 import { EmptyState, Spinner } from "../components/ui";
 import { Tabs } from "../components/Tabs";
 import { useDialogs } from "../components/Dialog";
+import { errorMessage } from "../lib/errors";
 
 type Tab = "accounts" | "roles";
 
@@ -34,8 +35,12 @@ export function Users() {
   const del = async (u: ManagedUser) => {
     if (!(await dialogs.confirm({ title: "Delete user", message: <>Delete the account <code className="font-mono text-text">{u.username}</code>?</>, danger: true, confirmLabel: "Delete" }))) return;
     setErr("");
-    const r = await api.deleteUser(u.id);
-    if (!r.ok) setErr(r.error ?? "could not delete");
+    try {
+      const r = await api.deleteUser(u.id);
+      if (!r.ok) setErr(r.error ?? "could not delete");
+    } catch (e) {
+      setErr(errorMessage(e, "could not delete"));
+    }
     load();
   };
 

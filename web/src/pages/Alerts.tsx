@@ -13,6 +13,9 @@ import { Tabs } from "../components/Tabs";
 import { useDialogs } from "../components/Dialog";
 import { useAlertPulse } from "../lib/alertStream";
 import { getPref, setPref } from "../lib/prefs";
+import { errorMessage } from "../lib/errors";
+import { InstanceWideNotice, instanceWideReason, useInstanceWideBlocked } from "../components/InstanceWide";
+import { useLatestRequest } from "../lib/latestRequest";
 
 // Metric names understood by a resource rule. "cpu" is Docker's own
 // one-core-is-100% figure; "cpu_total" normalises it across the host's cores.
@@ -118,16 +121,23 @@ function Feed({ onAckAllReady }: { onAckAllReady: (fn: (() => void) | null) => v
   // just shrank to one page shows an empty table and looks like a bug.
   useEffect(() => setOffset(0), [severity, kind, container, rule, q, unacked, host, showRepeats]);
 
+  // A filter change and the alert poll both reload; only the newest answer
+  // counts, or a slow request for the old filters overwrites the new ones (#400).
+  const begin = useLatestRequest();
   const load = useCallback(() => {
+    const latest = begin();
     api
       .alerts({ severity, kind, hideRepeats, container, rule, q, unacked, host: host === "" ? undefined : Number(host), sort, desc, limit: PAGE, offset })
       .then((r) => {
+        if (!latest()) return;
         setEvents(r.events);
         setTotal(r.total);
         setOutstanding(r.outstanding);
       })
-      .catch(() => setEvents([]));
-  }, [severity, kind, hideRepeats, container, rule, q, unacked, host, sort, desc, offset]);
+      .catch(() => {
+        if (latest()) setEvents([]);
+      });
+  }, [severity, kind, hideRepeats, container, rule, q, unacked, host, sort, desc, offset, begin]);
 
   // Refresh on the shared alert poll rather than a timer of its own: a second
   // interval is what made a toast arrive seconds after its row appeared.
@@ -137,7 +147,11 @@ function Feed({ onAckAllReady }: { onAckAllReady: (fn: (() => void) | null) => v
   }, [load, pulse.tick]);
 
   const ack = async (id: number) => {
-    await api.ackAlert(id);
+    try {
+      await api.ackAlert(id);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not acknowledge the alert", message: errorMessage(e) });
+    }
     load();
   };
 
@@ -612,13 +626,22 @@ export function Rules() {
 
   const dialogs = useDialogs();
   const fileRef = useRef<HTMLInputElement>(null);
+  const blocked = useInstanceWideBlocked("alerts");
   const toggle = async (r: AlertRule) => {
-    await api.toggleAlertRule(r.id, !r.enabled);
+    try {
+      await api.toggleAlertRule(r.id, !r.enabled);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not change the rule", message: errorMessage(e) });
+    }
     load();
   };
   const del = async (r: AlertRule) => {
     if (!(await dialogs.confirm({ title: "Delete alert rule", message: <>Delete the rule <code className="font-mono text-text">{r.name}</code>?</>, danger: true, confirmLabel: "Delete" }))) return;
-    await api.deleteAlertRule(r.id);
+    try {
+      await api.deleteAlertRule(r.id);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not delete the rule", message: errorMessage(e) });
+    }
     load();
   };
 
@@ -664,13 +687,14 @@ export function Rules() {
         <button className="btn-ghost" onClick={() => triggerDownload(api.exportAlertRulesUrl())} disabled={rules.length === 0} title="Download all rules as JSON">
           <Download className="h-4 w-4" /> Export
         </button>
-        <button className="btn-ghost" onClick={() => fileRef.current?.click()} title="Import rules from a JSON file">
+        <button className="btn-ghost disabled:opacity-40" disabled={blocked} onClick={() => fileRef.current?.click()} title={blocked ? instanceWideReason("alerts") : "Import rules from a JSON file"}>
           <Upload className="h-4 w-4" /> Import
         </button>
-        <button className="btn-primary" onClick={() => { setEditing(null); setShowForm((v) => !v); }}>
+        <button className="btn-primary disabled:opacity-40" disabled={blocked} title={blocked ? instanceWideReason("alerts") : undefined} onClick={() => { setEditing(null); setShowForm((v) => !v); }}>
           <Plus className="h-4 w-4" /> New rule
         </button>
       </div>
+      {blocked && <InstanceWideNotice section="alerts" />}
       {(showForm || editing) && (
         <RuleForm
           key={editing?.id ?? "new"}
@@ -999,7 +1023,11 @@ export function Webhooks() {
   const dialogs = useDialogs();
   const del = async (h: Webhook) => {
     if (!(await dialogs.confirm({ title: "Delete webhook", message: <>Delete the webhook <code className="font-mono text-text">{h.name}</code>?</>, danger: true, confirmLabel: "Delete" }))) return;
-    await api.deleteWebhook(h.id);
+    try {
+      await api.deleteWebhook(h.id);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not delete the webhook", message: errorMessage(e) });
+    }
     load();
   };
 
@@ -1295,7 +1323,11 @@ export function MaintenanceWindows() {
       message: <>Stop silencing <code className="font-mono text-text">{w.name}</code> now? Alerts covered by it will start paging again immediately.</>,
       confirmLabel: "End now",
     }))) return;
-    await api.endMaintenanceWindow(w.id);
+    try {
+      await api.endMaintenanceWindow(w.id);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not end the maintenance window", message: errorMessage(e) });
+    }
     load();
   };
   const del = async (w: MaintenanceWindow) => {
@@ -1304,7 +1336,11 @@ export function MaintenanceWindows() {
       message: <>Delete <code className="font-mono text-text">{w.name}</code>? This does not undo any silencing that already happened.</>,
       danger: true, confirmLabel: "Delete",
     }))) return;
-    await api.deleteMaintenanceWindow(w.id);
+    try {
+      await api.deleteMaintenanceWindow(w.id);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not delete the maintenance window", message: errorMessage(e) });
+    }
     load();
   };
 

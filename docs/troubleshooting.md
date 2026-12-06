@@ -11,8 +11,10 @@ Admins also see a **Docker Commander** group above the host checks: how Docker
 Commander itself is installed and what its environment stops it from doing (see
 [Docker Commander checks](#docker-commander-checks)).
 
-The checks run as soon as you open the page. **Run diagnostics** runs them again.
-Each result is **OK**, **Warning**, **Failed** or **Skipped**. A warning or
+The checks run as soon as you open the page. **Run diagnostics** runs them again;
+its spinner shows while they run, and the **Last check** tile next to the counts
+shows the time of the newest result, so a rerun is visible even when nothing
+changed. Each result is **OK**, **Warning**, **Failed** or **Skipped**. A warning or
 failure opens with its details, for example the names of the affected
 containers.
 
@@ -46,8 +48,9 @@ bindings** shows which running containers already hold the port.
 **Every action on a host fails with "this host is quarantined".** The host was a
 second local host in an older version and could not be converted safely, for
 example because it took its TLS certificates from the environment. Docker
-Commander won't connect to it. The message says what is missing; edit the
-host's connection settings, or delete it (see [Hosts](hosts.md)).
+Commander won't connect to it. The Hosts page marks it **quarantined** with
+the reason. An admin fixes it with **Edit connection** on its card, or deletes
+it (see [Hosts](hosts.md)).
 
 ## The checks
 

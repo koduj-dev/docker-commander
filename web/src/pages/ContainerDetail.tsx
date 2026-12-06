@@ -17,6 +17,8 @@ import { InspectModal } from "../components/InspectModal";
 import { triggerDownload } from "../components/LoadModal";
 import { FileBrowser } from "../components/FileBrowser";
 import { useCanWrite } from "../auth/access";
+import { useDialogs } from "../components/Dialog";
+import { errorMessage } from "../lib/errors";
 
 const MAX_SAMPLES = 60;
 const MAX_LOGS = 2000;
@@ -25,6 +27,7 @@ export function ContainerDetail() {
   const { id = "" } = useParams();
   // Export and file downloads hand over the container's content: write access.
   const canDownload = useCanWrite("containers");
+  const dialogs = useDialogs();
   const [detail, setDetail] = useState<Detail | null>(null);
   const [samples, setSamples] = useState<StatsSample[]>([]);
   const [logs, setLogs] = useState<LogLine[]>([]);
@@ -51,6 +54,10 @@ export function ContainerDetail() {
     live.subscribeLogs(logsSub, id, "300", (f) => {
       if (f.type === "log") {
         logBuf.current.push(f.data as LogLine);
+      } else if (f.type === "reset") {
+        // Reconnected: the tail is about to arrive again (#393).
+        logBuf.current = [];
+        setLogs([]);
       }
     });
 
@@ -73,8 +80,17 @@ export function ContainerDetail() {
     };
   }, [id]);
 
+  const [acting, setActing] = useState(false);
   const act = async (action: string) => {
-    await api.containerAction(id, action);
+    setActing(true);
+    try {
+      await api.containerAction(id, action);
+    } catch (e) {
+      // e.g. Start failing with "port is already allocated" (#391).
+      await dialogs.alert({ title: `Could not ${action} the container`, message: errorMessage(e) });
+    } finally {
+      setActing(false);
+    }
     await load();
   };
 
@@ -108,11 +124,11 @@ export function ContainerDetail() {
           <button className="btn-ghost" onClick={() => setInspecting(true)}><FileSearch className="h-4 w-4" /> Inspect</button>
           {running ? (
             <>
-              <button className="btn-ghost" onClick={() => act("restart")}><RotateCw className="h-4 w-4" /> Restart</button>
-              <button className="btn-danger" onClick={() => act("stop")}><Square className="h-4 w-4" /> Stop</button>
+              <button className="btn-ghost" disabled={acting} onClick={() => act("restart")}><RotateCw className="h-4 w-4" /> Restart</button>
+              <button className="btn-danger" disabled={acting} onClick={() => act("stop")}><Square className="h-4 w-4" /> Stop</button>
             </>
           ) : (
-            <button className="btn-primary" onClick={() => act("start")}><Play className="h-4 w-4" /> Start</button>
+            <button className="btn-primary" disabled={acting} onClick={() => act("start")}>{acting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />} Start</button>
           )}
         </div>
       </div>

@@ -6,11 +6,14 @@ import type { Registry } from "../lib/types";
 import { PageHeader } from "../layout/Shell";
 import { EmptyState, Spinner } from "../components/ui";
 import { useDialogs } from "../components/Dialog";
+import { errorMessage } from "../lib/errors";
+import { InstanceWideNotice, instanceWideReason, useInstanceWideBlocked } from "../components/InstanceWide";
 
 type TestState = { ok: boolean; text: string } | "loading" | undefined;
 
 export function Registries() {
   const dialogs = useDialogs();
+  const blocked = useInstanceWideBlocked("registries");
   const [regs, setRegs] = useState<Registry[] | null>(null);
   const [tests, setTests] = useState<Record<number, TestState>>({});
   const [showForm, setShowForm] = useState(false);
@@ -32,7 +35,11 @@ export function Registries() {
 
   const del = async (rg: Registry) => {
     if (!(await dialogs.confirm({ title: "Delete registry", message: <>Delete the stored credentials for <code className="font-mono text-text">{rg.name}</code>?</>, danger: true, confirmLabel: "Delete" }))) return;
-    await api.deleteRegistry(rg.id);
+    try {
+      await api.deleteRegistry(rg.id);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not delete the registry", message: errorMessage(e) });
+    }
     load();
   };
 
@@ -40,8 +47,9 @@ export function Registries() {
 
   return (
     <>
-      <PageHeader title="Registries" actions={<button className="btn-primary" onClick={() => setShowForm((v) => !v)}><Plus className="h-4 w-4" /> Add registry</button>} />
+      <PageHeader title="Registries" actions={<button className="btn-primary disabled:opacity-40" disabled={blocked} title={blocked ? instanceWideReason("registries") : undefined} onClick={() => setShowForm((v) => !v)}><Plus className="h-4 w-4" /> Add registry</button>} />
       <div className="p-6 space-y-4">
+        {blocked && <InstanceWideNotice section="registries" />}
         {showForm && <RegistryForm onDone={() => { setShowForm(false); load(); }} />}
         {regs.length === 0 ? (
           <EmptyState title="No registries" hint="Add credentials to pull private images and push." />

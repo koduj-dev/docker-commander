@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, type ReactNode } from "react";
+import { createContext, useContext, useRef, useState, type ReactNode } from "react";
 import { AlertTriangle, X } from "lucide-react";
 
 type ConfirmOpts = { title: string; message?: ReactNode; confirmLabel?: string; cancelLabel?: string; danger?: boolean };
@@ -26,20 +26,38 @@ export function useDialogs(): DialogApi {
 }
 
 export function DialogProvider({ children }: { children: ReactNode }) {
-  const [pending, setPending] = useState<Pending | null>(null);
+  const [pending, setPendingState] = useState<Pending | null>(null);
   const [value, setValue] = useState("");
+  // The open dialog, read synchronously: opening a second dialog while one is
+  // up must settle the first, or its caller's await never returns (#400).
+  const current = useRef<Pending | null>(null);
+
+  const dismiss = (p: Pending) => {
+    if (p.kind === "confirm") p.resolve(false);
+    else if (p.kind === "prompt") p.resolve(null);
+    else p.resolve();
+  };
+
+  // open shows next, settling any dialog it replaces as dismissed.
+  const open = (next: Pending) => {
+    const prev = current.current;
+    current.current = next;
+    if (prev) dismiss(prev);
+    setPendingState(next);
+  };
 
   const api: DialogApi = {
-    confirm: (opts) => new Promise((resolve) => setPending({ kind: "confirm", opts, resolve })),
-    prompt: (opts) => new Promise((resolve) => { setValue(opts.defaultValue ?? ""); setPending({ kind: "prompt", opts, resolve }); }),
-    alert: (opts) => new Promise((resolve) => setPending({ kind: "alert", opts, resolve })),
+    confirm: (opts) => new Promise((resolve) => open({ kind: "confirm", opts, resolve })),
+    prompt: (opts) => new Promise((resolve) => { setValue(opts.defaultValue ?? ""); open({ kind: "prompt", opts, resolve }); }),
+    alert: (opts) => new Promise((resolve) => open({ kind: "alert", opts, resolve })),
   };
 
   // settle clears the dialog and resolves the original promise. `accept` is the
   // confirm/submit action; otherwise it's a cancel/dismiss.
   const settle = (accept: boolean) => {
-    const p = pending;
-    setPending(null);
+    const p = current.current;
+    current.current = null;
+    setPendingState(null);
     if (!p) return;
     if (p.kind === "confirm") p.resolve(accept);
     else if (p.kind === "prompt") p.resolve(accept ? value.trim() || null : null);

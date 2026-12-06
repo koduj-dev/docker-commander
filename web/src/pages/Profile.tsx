@@ -835,9 +835,11 @@ function AccessTab({ access, error, onRetry }: { access: MyAccess | null; error:
                 <tr key={g.section} className="border-b border-border/50">
                   <td className="py-2 font-medium">{sectionLabel(g.section)}</td>
                   <td className="py-2">
-                    {g.write
-                      ? <span className="text-ok">view and change</span>
-                      : <span className="text-muted">view only</span>}
+                    {!g.write
+                      ? <span className="text-muted">view only</span>
+                      : g.writeAllHosts
+                        ? <span className="text-ok">view and change</span>
+                        : <span><span className="text-ok">change on local + {(g.writeHosts ?? []).length} host(s)</span><span className="text-muted">, view elsewhere</span></span>}
                   </td>
                   <td className="py-2 text-xs text-muted">
                     {g.allHosts === false
@@ -853,6 +855,8 @@ function AccessTab({ access, error, onRetry }: { access: MyAccess | null; error:
         <p className="text-xs text-muted">
           Sections an admin has turned off installation-wide never appear here, even if a role grants them.
           <b> Where</b> is the set of Docker hosts a grant reaches; the local daemon is always included.
+          Records that apply to every host — alert rules, log parse rules, project templates, service blocks,
+          compose fragments, registries, and adding a host — need <b>view and change</b> on every host.
         </p>
       </div>
     </div>

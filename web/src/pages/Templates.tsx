@@ -11,6 +11,7 @@ import { Tabs } from "../components/Tabs";
 import { useDialogs } from "../components/Dialog";
 import { buildTree, TreeItem } from "../components/FileTree";
 import { bytes as fmtBytes } from "../lib/format";
+import { InstanceWideNotice, instanceWideReason, useInstanceWideBlocked } from "../components/InstanceWide";
 // CodeMirror is heavy — load it only when an editor/viewer actually opens.
 const CodeEditor = lazy(() => import("../components/CodeEditor").then((m) => ({ default: m.CodeEditor })));
 
@@ -33,6 +34,7 @@ export function Templates() {
   const [openBlock, setOpenBlock] = useState<ServiceBlockMeta | "new" | null>(null);
   const [openFrag, setOpenFrag] = useState<ComposeFragmentMeta | "new" | null>(null);
   const [tab, setTab] = useState<TplTab>("presets");
+  const blocked = useInstanceWideBlocked("projects");
   const dialogs = useDialogs();
 
   const load = useCallback(() => {
@@ -79,15 +81,17 @@ export function Templates() {
   if (!templates || !blocks || !fragments)
     return (<><PageHeader title="Templates" /><div className="p-6 flex items-center gap-2 text-muted"><Spinner /> Loading…</div></>);
 
+  const blockedTitle = blocked ? instanceWideReason("projects") : undefined;
   const headerAction =
-    tab === "blocks" ? <button className="btn-primary px-3 py-1.5 text-sm" onClick={() => setOpenBlock("new")}><Plus className="h-4 w-4" /> New service block</button>
-    : tab === "definitions" ? <button className="btn-primary px-3 py-1.5 text-sm" onClick={() => setOpenFrag("new")}><Plus className="h-4 w-4" /> New definition</button>
+    tab === "blocks" ? <button className="btn-primary px-3 py-1.5 text-sm disabled:opacity-40" disabled={blocked} title={blockedTitle} onClick={() => setOpenBlock("new")}><Plus className="h-4 w-4" /> New service block</button>
+    : tab === "definitions" ? <button className="btn-primary px-3 py-1.5 text-sm disabled:opacity-40" disabled={blocked} title={blockedTitle} onClick={() => setOpenFrag("new")}><Plus className="h-4 w-4" /> New definition</button>
     : undefined;
 
   return (
     <>
       <PageHeader title="Templates" actions={headerAction} />
       <div className="p-6 space-y-4">
+        {blocked && <InstanceWideNotice section="projects" />}
         <Tabs
           active={tab}
           onChange={setTab}
@@ -386,7 +390,9 @@ function TemplateFilesModal({ template, onClose }: { template: ProjectTemplateMe
 
   const dirOf = (path: string) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
 
-  const loadFiles = useCallback((select?: string) => {
+  // afterSave: see ProjectEditor's loadFiles — a reload after a save keeps
+  // text typed while the save was in flight (#398).
+  const loadFiles = useCallback((select?: string, afterSave?: { name: string; text: string }) => {
     const p = readOnly
       ? api.projectTemplate(template.id).then((d) => d.files.map((f): ProjectFile => ({ name: f.path, content: f.content, size: f.content.length, isDir: false })))
       : api.templateFiles(template.id);
@@ -395,7 +401,10 @@ function TemplateFilesModal({ template, onClose }: { template: ProjectTemplateMe
       setActive((cur) => {
         const want = select ?? cur;
         const pick = fs.find((f) => !f.isDir && f.name === want) ?? fs.find((f) => f.name === "compose.yml") ?? fs.find((f) => !f.isDir);
-        if (pick) setDraft(pick.content ?? "");
+        if (pick) {
+          if (!afterSave) setDraft(pick.content ?? "");
+          else setDraft((prev) => (pick.name === afterSave.name && prev === afterSave.text ? pick.content ?? "" : prev));
+        }
         return pick?.name ?? "";
       });
       return fs;
@@ -423,7 +432,8 @@ function TemplateFilesModal({ template, onClose }: { template: ProjectTemplateMe
 
   const save = async () => {
     setBusy("save");
-    try { await api.writeTemplateFile(template.id, active, draft); loadFiles(active); }
+    const name = active, text = draft;
+    try { await api.writeTemplateFile(template.id, name, text); await loadFiles(undefined, { name, text }); }
     catch (e) { dialogs.alert({ title: "Save failed", message: e instanceof Error ? e.message : "unknown error" }); }
     finally { setBusy(""); }
   };

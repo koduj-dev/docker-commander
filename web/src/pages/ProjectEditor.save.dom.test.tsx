@@ -1,0 +1,141 @@
+/** @vitest-environment happy-dom */
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { MemoryRouter } from "react-router-dom";
+import { DialogProvider } from "../components/Dialog";
+import { ProjectEditor } from "./Projects";
+import type { Project, ProjectFile } from "../lib/types";
+
+// Two editor defects from the 2026-11-29 review:
+//  - #398: text typed while Save was in flight was replaced by the saved copy
+//    when the reload after the save landed.
+//  - #392: Down (docker compose down) ran with one click, right next to Deploy.
+
+const projectFiles = vi.hoisted(() => vi.fn());
+const writeProjectFile = vi.hoisted(() => vi.fn());
+const downProject = vi.hoisted(() => vi.fn());
+
+vi.mock("../lib/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/api")>();
+  return {
+    ...actual,
+    api: {
+      ...actual.api,
+      projectProfiles: vi.fn().mockResolvedValue({ profiles: [] }),
+      projectFiles,
+      writeProjectFile,
+      downProject,
+      listProjectSecrets: vi.fn().mockResolvedValue([]),
+      projectDownloadUrl: () => "/dl",
+      projectFileDownloadUrl: () => "/dl",
+      savePrefs: () => Promise.resolve(),
+    },
+  };
+});
+
+// CodeMirror can't be typed into from a DOM test; a textarea with the same
+// value/onChange contract stands in for it.
+vi.mock("../components/CodeEditor", () => ({
+  CodeEditor: ({ value, onChange }: { value: string; onChange: (v: string) => void }) => (
+    <textarea data-testid="editor" value={value} onChange={(e) => onChange(e.target.value)} />
+  ),
+}));
+
+const project = {
+  id: 7, name: "shop", slug: "shop", composeFile: "compose.yml", hostId: 0, allowRemoteHostPaths: false,
+  lastDeployedProfiles: [],
+} as unknown as Project;
+
+const file = (content: string): ProjectFile => ({ name: "compose.yml", content, size: content.length, isDir: false } as ProjectFile);
+
+let container: HTMLDivElement;
+let root: Root;
+
+const editor = () => container.querySelector('[data-testid="editor"]') as HTMLTextAreaElement;
+
+function type(value: string) {
+  const el = editor();
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+  setter.call(el, value);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+const buttonText = (t: string) => [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === t) as HTMLButtonElement | undefined;
+
+async function render(deployed = false) {
+  await act(async () => {
+    root.render(
+      <MemoryRouter>
+        <DialogProvider>
+          <ProjectEditor project={project} composeAvailable deployed={deployed} onClose={() => {}} onOutput={() => {}} />
+        </DialogProvider>
+      </MemoryRouter>,
+    );
+  });
+  // The lazy editor resolves on a later tick.
+  for (let i = 0; i < 5 && !editor(); i++) await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+}
+
+beforeEach(() => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  projectFiles.mockResolvedValue([file("v1\n")]);
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+afterEach(() => { act(() => root.unmount()); container.remove(); vi.clearAllMocks(); });
+
+describe("ProjectEditor save race (#398)", () => {
+  it("keeps what was typed while the save was in flight", async () => {
+    await render();
+    expect(editor().value).toBe("v1\n");
+
+    let finishWrite: () => void = () => {};
+    writeProjectFile.mockReturnValue(new Promise<void>((res) => { finishWrite = res; }));
+    await act(async () => type("v2\n"));
+    await act(async () => buttonText("Save")!.click());
+    expect(writeProjectFile).toHaveBeenCalledWith(7, "compose.yml", "v2\n");
+
+    // Typing continues while the request is out.
+    await act(async () => type("v2\nmore\n"));
+    projectFiles.mockResolvedValue([file("v2\n")]); // the server now holds what was saved
+    await act(async () => finishWrite());
+    await act(async () => {});
+
+    expect(editor().value).toBe("v2\nmore\n");
+    // ...and it is unsaved, which it is: Save is offered again.
+    expect(buttonText("Save")!.disabled).toBe(false);
+  });
+
+  it("takes the server's copy when nothing was typed during the save", async () => {
+    await render();
+    writeProjectFile.mockResolvedValue(undefined);
+    await act(async () => type("v2\n"));
+    projectFiles.mockResolvedValue([file("v2\n")]);
+    await act(async () => buttonText("Save")!.click());
+    await act(async () => {});
+    expect(editor().value).toBe("v2\n");
+    expect(buttonText("Save")!.disabled).toBe(true); // clean
+  });
+});
+
+describe("ProjectEditor Down (#392)", () => {
+  it("asks before docker compose down, and cancelling runs nothing", async () => {
+    await render(true);
+    await act(async () => buttonText("Down")!.click());
+    expect(downProject).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("docker compose down");
+    await act(async () => buttonText("Cancel")!.click());
+    expect(downProject).not.toHaveBeenCalled();
+  });
+
+  it("runs down once confirmed", async () => {
+    downProject.mockResolvedValue({ ok: true, output: "" });
+    await render(true);
+    await act(async () => buttonText("Down")!.click());
+    const confirm = [...container.querySelectorAll("form button")].find((b) => b.textContent?.trim() === "Down") as HTMLButtonElement;
+    await act(async () => confirm.click());
+    expect(downProject).toHaveBeenCalledWith(7);
+  });
+});
