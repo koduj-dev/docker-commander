@@ -249,8 +249,15 @@ func (s *Server) checkAccess(ctx context.Context, u *store.User, section string,
 	// see on the Hosts page. A role may now be limited to specific hosts, and an
 	// unscoped grant still reaches all of them so nobody's reach changed on
 	// upgrade.
-	if !g.HasHost(s.store.NormalizeHostID(ctx, hostID)) {
+	host := s.store.NormalizeHostID(ctx, hostID)
+	if !g.HasHost(host) {
 		return errors.New("your access to this section does not include that host")
+	}
+	// A write needs a WRITABLE grant that reaches this host. Holding write on
+	// one host and read on another must not add up to write on both
+	// (GHSA-q958-wv77-w8v9).
+	if write && !g.CanWriteHost(host) {
+		return errors.New("your access to this section is read-only on that host")
 	}
 	return nil
 }
@@ -417,6 +424,50 @@ func (s *Server) visibleHostIDs(r *http.Request) ([]int64, bool) {
 		return nil, true
 	}
 	hosts, all, err := s.store.ReachableHosts(ctx, u)
+	if err != nil {
+		return localOnly(), false
+	}
+	if all {
+		return nil, true
+	}
+	ids := localOnly()
+	for id := range hosts {
+		ids = append(ids, id)
+	}
+	return ids, false
+}
+
+// sectionHostIDs is visibleHostIDs for ONE section's grant: the hosts the caller
+// may read in section (or, with write=true, write in it). The alert feed, bulk
+// acknowledge and the audit log belong to a section and must be scoped by that
+// section's grant — reach in any other section says nothing about them
+// (GHSA-8p2j-cx9q-w3xj). Same fail-closed behaviour and local-daemon handling as
+// visibleHostIDs.
+func (s *Server) sectionHostIDs(r *http.Request, section string, write bool) ([]int64, bool) {
+	ctx := r.Context()
+	localOnly := func() []int64 {
+		ids := []int64{0}
+		if hosts, err := s.store.ListHosts(ctx); err == nil {
+			for _, h := range hosts {
+				if h.Kind == "local" {
+					ids = append(ids, h.ID)
+				}
+			}
+		}
+		return ids
+	}
+	claims, ok := auth.ClaimsFrom(ctx)
+	if !ok {
+		return localOnly(), false
+	}
+	u, err := s.store.UserByID(ctx, claims.UserID)
+	if err != nil {
+		return localOnly(), false
+	}
+	if u.IsAdmin() {
+		return nil, true
+	}
+	hosts, all, err := s.store.SectionHosts(ctx, u, section, write)
 	if err != nil {
 		return localOnly(), false
 	}

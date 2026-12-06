@@ -6,6 +6,15 @@ All notable changes to Docker Commander are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- **Host scope of combined roles.** A user holding a writable role on some hosts
+  and a read-only role on others could change things on the read-only hosts too.
+  Writes now need a writable grant on the host they target, and a role's
+  sections and hosts are saved together. The alert feed, bulk acknowledge and
+  the audit log follow their own section's host scope
+  (GHSA-q958-wv77-w8v9, GHSA-8p2j-cx9q-w3xj).
+
 ### Fixed
 
 - **APT publish no longer fails when context-commander releases at the same

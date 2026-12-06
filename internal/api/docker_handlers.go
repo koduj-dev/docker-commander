@@ -810,9 +810,10 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 	}
 	before, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
 	// The reader's host scope goes into the query, ahead of the limit; see
-	// RecentAudit. visibleHostIDs includes 0 (entries with no host) and the local
-	// daemon by both of its names.
-	ids, all := s.visibleHostIDs(r)
+	// RecentAudit. The scope is the "audit" grant's own hosts, not reach in
+	// other sections (GHSA-8p2j-cx9q-w3xj); it includes 0 (entries with no host)
+	// and the local daemon by both of its names.
+	ids, all := s.sectionHostIDs(r, "audit", false)
 	entries, err := s.store.RecentAudit(r.Context(), limit, before, ids, all)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "could not read audit log")
@@ -822,10 +823,9 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 	// describe activity on hosts the reader was scoped away from — the same leak
 	// as the alert feed, in a section that is itself authority-level. Entries with
 	// no host dimension (host 0) stay visible to everyone who holds "audit".
-	visible := s.visibleHosts(r)
 	shown := make([]store.AuditEntry, 0, len(entries))
 	for _, e := range entries {
-		if visible(e.HostID) {
+		if all || containsInt64(ids, e.HostID) {
 			shown = append(shown, e)
 		}
 	}

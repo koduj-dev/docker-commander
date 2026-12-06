@@ -209,14 +209,16 @@ func (s *Server) handleDeleteAlertRule(w http.ResponseWriter, r *http.Request) {
 // host scope. It writes the error response and returns ok=false when an explicit
 // ?host= falls outside that scope.
 //
-// Shared by listing and bulk acknowledge on purpose: "acknowledge everything I
-// can see" must mean exactly what the list showed.
-func (s *Server) alertQueryFrom(w http.ResponseWriter, r *http.Request) (store.AlertQuery, bool) {
+// Shared by listing and bulk acknowledge: both are scoped by the "alerts"
+// grant itself, never by reach in other sections (GHSA-8p2j-cx9q-w3xj). write
+// selects the grant's write reach, which bulk acknowledge needs: it must clear
+// only alerts the caller could acknowledge one by one.
+func (s *Server) alertQueryFrom(w http.ResponseWriter, r *http.Request, write bool) (store.AlertQuery, bool) {
 	q := r.URL.Query()
 	// Host scoping goes INTO the query, not over its result: filtering a page
 	// after fetching it yields short pages and a total that counts rows the
 	// caller isn't allowed to see.
-	ids, all := s.visibleHostIDs(r)
+	ids, all := s.sectionHostIDs(r, "alerts", write)
 	aq := store.AlertQuery{
 		Severity:    q.Get("severity"),
 		Kind:        q.Get("kind"),
@@ -248,7 +250,7 @@ func (s *Server) alertQueryFrom(w http.ResponseWriter, r *http.Request) (store.A
 }
 
 func (s *Server) handleListAlertEvents(w http.ResponseWriter, r *http.Request) {
-	aq, ok := s.alertQueryFrom(w, r)
+	aq, ok := s.alertQueryFrom(w, r, false)
 	if !ok {
 		return
 	}
@@ -331,7 +333,7 @@ func atoiDefault(s string, def int) int {
 // what the screen in front of the user implies, and the count is returned so the
 // UI can say what happened.
 func (s *Server) handleAckAllAlertEvents(w http.ResponseWriter, r *http.Request) {
-	aq, ok := s.alertQueryFrom(w, r)
+	aq, ok := s.alertQueryFrom(w, r, true)
 	if !ok {
 		return
 	}

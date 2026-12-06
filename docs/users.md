@@ -121,6 +121,11 @@ metrics history is refused even if you know the container id. Per-host views
 (dashboard counts, disk usage, published ports, topology, the events feed) are
 each checked against the host they name.
 
+The alert feed, acknowledging alerts in bulk and the audit log follow the scope
+of **their own** section: your *alerts* grant decides which alerts you see and
+can acknowledge, your *audit* grant which audit entries you see. Reach in another
+section, such as containers on every host, doesn't widen them.
+
 ## Roles from LDAP groups
 
 A group mapping in [Settings → LDAP](settings.md) grants **roles** to members of
