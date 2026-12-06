@@ -105,7 +105,7 @@ func (h *handler) listMaintenanceWindows(ctx context.Context, req *mcpsdk.CallTo
 		// Same visibility rule as write access: a window naming a host outside
 		// the caller's reach must not even be listed (leaks the host's name
 		// and the window's reason otherwise).
-		if h.maintenanceWindowHostsAllowed(ctx, p, w.HostIDs) {
+		if h.maintenanceWindowHostsAllowed(ctx, p, w.HostIDs, false) {
 			out.Windows = append(out.Windows, toMaintenanceWindowOut(w))
 		}
 	}
@@ -145,7 +145,7 @@ func (h *handler) createMaintenanceWindow(ctx context.Context, req *mcpsdk.CallT
 		}
 	}
 	hostIDs := h.normalizeHostIDs(ctx, in.HostIDs)
-	if !h.maintenanceWindowHostsAllowed(ctx, p, hostIDs) {
+	if !h.maintenanceWindowHostsAllowed(ctx, p, hostIDs, true) {
 		return nil, maintenanceWindowOut{}, errors.New("cannot scope a maintenance window to a host outside your access")
 	}
 	now := time.Now()
@@ -184,7 +184,7 @@ func (h *handler) endMaintenanceWindow(ctx context.Context, req *mcpsdk.CallTool
 		return nil, endMaintenanceWindowOut{}, errors.New("id is required")
 	}
 	win, werr := h.deps.Store.MaintenanceWindowByID(ctx, in.ID)
-	if werr != nil || !h.maintenanceWindowHostsAllowed(ctx, p, win.HostIDs) {
+	if werr != nil || !h.maintenanceWindowHostsAllowed(ctx, p, win.HostIDs, true) {
 		return nil, endMaintenanceWindowOut{}, errNoSuchMaintenanceWindow
 	}
 	if err := h.deps.Store.EndMaintenanceWindow(ctx, in.ID); err != nil {
@@ -215,17 +215,20 @@ func (h *handler) normalizeHostIDs(ctx context.Context, ids []int64) []int64 {
 // hostIDs ("every host") requires unrestricted host access. hostIDs is
 // expected already normalized (see normalizeHostIDs) — callers reading a
 // STORED window's ids pass them through here too, as defense in depth.
-func (h *handler) maintenanceWindowHostsAllowed(ctx context.Context, p *principal, hostIDs []int64) bool {
+//
+// write selects the alerts grant's write reach (create/end) rather than its
+// read reach (list), as on the REST side.
+func (h *handler) maintenanceWindowHostsAllowed(ctx context.Context, p *principal, hostIDs []int64, write bool) bool {
 	if len(hostIDs) == 0 {
-		_, all := h.scopedHostIDs(ctx, p)
+		_, all := h.scopedHostIDs(ctx, p, "alerts", write)
 		return all
 	}
 	for _, id := range hostIDs {
 		id := h.deps.Store.NormalizeHostID(ctx, id)
-		if p.narrowed("alerts", false, id) != nil {
+		if p.narrowed("alerts", write, id) != nil {
 			return false
 		}
-		if h.deps.CheckAccess(ctx, p.user, "alerts", false, id) != nil {
+		if h.deps.CheckAccess(ctx, p.user, "alerts", write, id) != nil {
 			return false
 		}
 	}

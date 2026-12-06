@@ -6,6 +6,53 @@ All notable changes to Docker Commander are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- **"Save as template" respects host scope.** Copying a project into a template
+  now needs read access to the project's host, like every other way of reading
+  its files (GHSA-2g43-4qpg-xf53).
+- **"Allow host paths" no longer travels with a moved project.** Moving a
+  project to another host with the setting kept on needs write access to Hosts,
+  the same as turning it on (GHSA-j64h-39pj-r6jx).
+- **MCP `list_hosts` lists only hosts the caller may see**, and a metrics series
+  with no recorded host is readable only by a caller without host restrictions
+  (GHSA-m23g-5jx3-jj3g).
+- **Host 0 is the local host and nothing else.** Requests that don't name a host
+  no longer fall back to another host when the local host was deleted. A
+  second local host can't be added, and a local host always uses the default
+  Docker socket (or `DOCKER_HOST`), never an address stored on its row. An
+  extra local host with a `unix://` or `tcp://` address from an older database
+  is converted at startup into a TCP host with that address, so it keeps
+  reaching the same daemon; one with any other address, or a `tcp://` one
+  while Docker TLS settings are in the environment, is converted and disabled.
+  Maintenance windows that cover the local host are listed in the log for
+  review, and an address stored on the local host itself is reported by the
+  diagnostics. Disabling or deleting the local host, which every user shares,
+  needs an admin (GHSA-9cp3-6qrv-wpvq).
+- **Revoked sessions end everywhere.** The MCP sign-in (OAuth consent) page and
+  every open live connection (logs and stats, container shells, events, image
+  pulls and pushes) now check that the session is still valid, so signing out,
+  revoking a session, changing the password or the session expiring applies
+  there too (GHSA-vxg7-3xw7-pw53).
+- **Browsing a volume never creates it.** The file browser refuses a volume that
+  doesn't exist (GHSA-7jmp-rrpg-9372).
+- **Host scope of combined roles.** A user holding a writable role on some hosts
+  and a read-only role on others could change things on the read-only hosts too.
+  Writes now need a writable grant on the host they target, and a role's
+  sections and hosts are saved together. The project, alert and audit lists and
+  container metrics history follow their own section's host scope,
+  and records that apply to every host (alert rules, log parsing rules, project
+  templates, service blocks, compose fragments, registries, adding a host) need
+  write on every host (GHSA-q958-wv77-w8v9, GHSA-8p2j-cx9q-w3xj).
+
+### Changed
+
+- Routine Go, npm and GitHub Actions dependency updates, among them the Docker
+  client (moby API 1.57), the MCP Go SDK 1.9 and SQLite 1.64. The Topology
+  graph moves to React Flow 13; it keeps its dark theme and the same fit
+  padding. The test-only `ws` package goes to 8.23.1 (GHSA-37g9-w4hg-h9qr, a
+  dev dependency, not in the shipped binary).
+
 ### Fixed
 
 - **`--restore --force` really restores.** After a crash the old database's
@@ -59,12 +106,26 @@ All notable changes to Docker Commander are documented here. The format follows
   413 that says so instead of "request body too large" (#390).
 - Editing a backup job that no longer exists returns 404 instead of
   reporting success (#399).
+- **A restored seed volume keeps its driver and labels.** When a failed deploy
+  had removed a seeded volume, the restore recreated it as a plain local volume:
+  an NFS or other driver volume came back on local disk, without its labels.
 - **APT publish no longer fails when context-commander releases at the same
   time.** Both projects publish into the shared `koduj-dev/apt` repository. When
   the other one pushed first, our push was refused and the new `.deb` packages
   were missing from APT until someone re-ran the job. The publish now rebuilds
   the archive on top of the other project's commit and retries, so both
   packages end up in one signed index (#374).
+- **Deploys to an SSH host use the host key trusted in Docker Commander.** A
+  host trusted with **Trust this host** worked for the dashboard, but project
+  deploys, builds and scans failed with *Host key verification failed*, because
+  the `docker` CLI checked only `~/.ssh/known_hosts`. They now verify against
+  the trusted key, like the rest of the app (#397).
+- **A backport release no longer replaces the newest version in APT and
+  Homebrew.** The APT publish used whatever release was marked latest instead of
+  the tag that triggered it, and the Homebrew formula was rewritten for every
+  tag, so tagging a patch for an older line would have downgraded `brew`
+  installs. Both now publish only the newest `vX.Y.Z`; a manual APT run for a
+  specific tag still goes ahead (#396).
 
 ## [1.7.4] — 2026-11-16
 

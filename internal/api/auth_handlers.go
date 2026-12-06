@@ -623,6 +623,10 @@ func (s *Server) handleMyAccess(w http.ResponseWriter, r *http.Request) {
 		// daemon). Reported so the page can't imply reach the account hasn't got.
 		AllHosts bool    `json:"allHosts"`
 		Hosts    []int64 `json:"hosts"`
+		// WriteAllHosts / WriteHosts are where Write applies. Write alone used to
+		// imply every host in Hosts, which overstated a mixed grant.
+		WriteAllHosts bool    `json:"writeAllHosts"`
+		WriteHosts    []int64 `json:"writeHosts"`
 	}
 	out := map[string]any{
 		"admin":    u.IsAdmin(),
@@ -677,9 +681,15 @@ func (s *Server) handleMyAccess(w http.ResponseWriter, r *http.Request) {
 			hosts = append(hosts, id)
 		}
 		sort.Slice(hosts, func(i, j int) bool { return hosts[i] < hosts[j] })
+		writeHosts := make([]int64, 0, len(g.WriteHosts))
+		for id := range g.WriteHosts {
+			writeHosts = append(writeHosts, id)
+		}
+		sort.Slice(writeHosts, func(i, j int) bool { return writeHosts[i] < writeHosts[j] })
 		effective = append(effective, grantOut{
 			Section: sec, Write: g.Write, From: sources[sec],
 			AllHosts: g.AllHosts, Hosts: hosts,
+			WriteAllHosts: g.Write && g.WriteAllHosts, WriteHosts: writeHosts,
 		})
 	}
 	out["effective"] = effective

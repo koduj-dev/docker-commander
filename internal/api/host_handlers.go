@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/koduj-dev/docker-commander/internal/auth"
 	"github.com/koduj-dev/docker-commander/internal/docker"
 	"github.com/koduj-dev/docker-commander/internal/store"
 )
@@ -41,8 +42,13 @@ func (s *Server) handleCreateHost(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "local":
+		// The local host is built in (store.EnsureLocalHost). A second local
+		// row would be in every caller's scope and could redirect host 0
+		// (GHSA-9cp3-6qrv-wpvq), so it can't be added — by anyone.
+		writeErr(w, http.StatusBadRequest, store.ErrLocalHostReserved.Error())
+		return
 	default:
-		writeErr(w, http.StatusBadRequest, "kind must be local, tcp or ssh")
+		writeErr(w, http.StatusBadRequest, "kind must be tcp or ssh")
 		return
 	}
 
@@ -87,8 +93,28 @@ func (s *Server) scopedHostID(w http.ResponseWriter, r *http.Request, write bool
 			writeErr(w, http.StatusForbidden, "read-only")
 			return 0, false
 		}
+		// The local host is in every scope (host 0, and its row normalises to
+		// 0), so the check above passes for any Hosts writer — even one scoped
+		// to a single remote host — while disabling or deleting it takes the
+		// local daemon away from every user. No per-host grant can express
+		// "owns the shared host", so changing it is an admin decision, like the
+		// other instance-wide settings.
+		if s.store.NormalizeHostID(r.Context(), id) == 0 && !s.callerIsAdmin(r) {
+			writeErr(w, http.StatusForbidden, "the local host is shared by every user; only an admin can change it")
+			return 0, false
+		}
 	}
 	return id, true
+}
+
+// callerIsAdmin reports whether the signed-in caller is an admin account.
+func (s *Server) callerIsAdmin(r *http.Request) bool {
+	claims, ok := auth.ClaimsFrom(r.Context())
+	if !ok {
+		return false
+	}
+	u, err := s.store.UserByID(r.Context(), claims.UserID)
+	return err == nil && u.IsAdmin()
 }
 
 // handleUpdateHost updates a host's per-host alert email override and/or its

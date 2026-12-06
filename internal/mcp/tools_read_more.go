@@ -166,7 +166,11 @@ func (h *handler) metricsHistory(ctx context.Context, req *mcpsdk.CallToolReques
 		return nil, metricsHistoryOut{}, err
 	}
 	if !known {
-		hostID = -1 // reachable only by a caller with no host restriction
+		// Reachable only by a caller with no host restriction. This used to be
+		// -1, which authorizeCharged normalises to 0 — the local daemon, which
+		// every scope includes — so any dashboard reader could read a host-less
+		// series (GHSA-m23g-5jx3-jj3g).
+		hostID = unknownHostID
 	}
 	if _, err := h.authorize(ctx, req, "dashboard", false, hostID); err != nil {
 		return nil, metricsHistoryOut{}, err
@@ -253,7 +257,7 @@ func (h *handler) recentAudit(ctx context.Context, req *mcpsdk.CallToolRequest, 
 	}
 	// Scoped to the hosts this principal may see, like the REST log. This tool
 	// used to return every host's entries to any holder of "audit".
-	ids, all := h.scopedHostIDs(ctx, p)
+	ids, all := h.scopedHostIDs(ctx, p, "audit", false)
 	entries, err := h.deps.Store.RecentAudit(ctx, limit, 0, ids, all)
 	if err != nil {
 		return nil, recentAuditOut{}, err

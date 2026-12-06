@@ -47,6 +47,22 @@ func postJSON(t *testing.T, h http.HandlerFunc, target string, body any) *httpte
 	return w
 }
 
+// postJSONAsAdmin is postJSON as a signed-in admin. Handlers that resolve a
+// record named in the body authorize against that record's host, so they need
+// a caller (save-as-template since GHSA-2g43-4qpg-xf53).
+func postJSONAsAdmin(t *testing.T, srv *Server, h http.HandlerFunc, target string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	uid, err := srv.store.CreateUser(t.Context(), &store.User{Username: "tpl-admin", Role: "admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(body)
+	r := httptest.NewRequest("POST", target, bytes.NewReader(b)).WithContext(ctxAs(uid, "admin"))
+	w := httptest.NewRecorder()
+	h(w, r)
+	return w
+}
+
 // createProject drives handleCreateProject and returns the new project id.
 func createProject(t *testing.T, srv *Server, body any) int64 {
 	t.Helper()
@@ -165,7 +181,7 @@ func TestSaveProjectAsTemplateAndList(t *testing.T) {
 		"template": map[string]string{"id": "nginx-static", "source": "builtin"},
 	})
 
-	w := postJSON(t, srv.handleCreateProjectTemplate, "/api/project-templates", map[string]any{
+	w := postJSONAsAdmin(t, srv, srv.handleCreateProjectTemplate, "/api/project-templates", map[string]any{
 		"name": "My Preset", "description": "saved", "fromProjectId": id,
 	})
 	if w.Code != http.StatusOK {
@@ -352,7 +368,7 @@ func TestTemplateFileEditAndMetaUpdate(t *testing.T) {
 		"name":     "Seed2",
 		"template": map[string]string{"id": "nginx-static", "source": "builtin"},
 	})
-	sw := postJSON(t, srv.handleCreateProjectTemplate, "/api/project-templates", map[string]any{
+	sw := postJSONAsAdmin(t, srv, srv.handleCreateProjectTemplate, "/api/project-templates", map[string]any{
 		"name": "Editable", "fromProjectId": id,
 	})
 	if sw.Code != http.StatusOK {

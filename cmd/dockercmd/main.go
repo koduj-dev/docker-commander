@@ -563,6 +563,18 @@ func runServer(shutdownCtx context.Context) error {
 	if err := st.EnsureLocalHost(ctx); err != nil {
 		return err
 	}
+	migrated, err := st.MigrateStrayLocalHosts(ctx, os.Getenv("DOCKER_TLS_VERIFY") != "" || os.Getenv("DOCKER_CERT_PATH") != "")
+	if err != nil {
+		return fmt.Errorf("migrate stray local hosts: %w", err)
+	}
+	for _, m := range migrated {
+		log.Printf("hosts: %s", m)
+	}
+	if warns, err := st.LocalHostWarnings(ctx); err == nil {
+		for _, w := range warns {
+			log.Printf("hosts: %s", w)
+		}
+	}
 
 	secret, err := loadOrCreateJWTSecret(ctx, st)
 	if err != nil {

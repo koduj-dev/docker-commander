@@ -17,6 +17,7 @@ import (
 
 	"github.com/koduj-dev/docker-commander/internal/docker"
 	"github.com/koduj-dev/docker-commander/internal/selfupdate"
+	"github.com/koduj-dev/docker-commander/internal/store"
 )
 
 // Diagnostics for Docker Commander itself: where and how it runs, and what that
@@ -61,8 +62,9 @@ type instanceEnv struct {
 	writeCheck   bool // writable answers for real (not on Windows)
 
 	hasLocal      bool
-	localDisabled bool  // the local host is switched off in Hosts
-	dockerErr     error // reaching the local daemon
+	localDisabled bool   // the local host is switched off in Hosts
+	localAddress  string // an address stored on the local host's row (ignored)
+	dockerErr     error  // reaching the local daemon
 	stacks        []docker.StackFileAccess
 	stacksErr     error
 
@@ -116,16 +118,27 @@ func (s *Server) gatherInstanceEnv(ctx context.Context) instanceEnv {
 	}
 	e.dataDirPaths, e.dataDirMore = dataDirPaths(e.dataDir)
 
+	// The local host is host 0: the lowest-id local row (LocalHostID), not
+	// whichever local row sorts first by name.
+	localID, err := s.store.LocalHostID(ctx)
+	if errors.Is(err, store.ErrNotFound) {
+		return e
+	}
+	if err != nil {
+		e.dockerErr = err
+		return e
+	}
 	hosts, err := s.store.ListHosts(ctx)
 	if err != nil {
 		e.dockerErr = err
 		return e
 	}
 	for _, h := range hosts {
-		if h.Kind != "local" {
+		if h.ID != localID {
 			continue
 		}
 		e.hasLocal = true
+		e.localAddress = h.Address
 		// Switched off in Hosts (a remote-only install keeps the seeded local
 		// host that way, often with no local daemon at all): not a failure, and
 		// nothing to contact.
@@ -322,6 +335,19 @@ func checkDockerAccess(e instanceEnv) docker.CheckResult {
 		r.Status = docker.CheckFail
 		r.Message = "Can't reach the local Docker daemon."
 		r.Details = []string{e.dockerErr.Error(), "Check that Docker is running, and DOCKER_HOST if the socket isn't at the default path."}
+	}
+	// An older version let the local host carry an address (a rootless or
+	// Podman socket) and dialled it. The local host now always uses the default
+	// socket or DOCKER_HOST, so that address is ignored: say so rather than let
+	// its projects quietly talk to another daemon.
+	if e.localAddress != "" && r.Status != docker.CheckSkipped {
+		if r.Status == docker.CheckOK {
+			r.Status = docker.CheckWarn
+			r.Message = "Connected to the local Docker daemon, but the local host has a stored address that is ignored."
+		}
+		r.Details = append(r.Details,
+			fmt.Sprintf("The local host's stored address %q is ignored: the local host always uses DOCKER_HOST or the default socket.", e.localAddress),
+			"If that address is a different daemon (rootless Docker, Podman), set DOCKER_HOST for Docker Commander, or add it in Hosts as a TCP host with that address.")
 	}
 	return r
 }

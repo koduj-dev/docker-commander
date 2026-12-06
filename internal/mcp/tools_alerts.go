@@ -103,7 +103,7 @@ func (h *handler) listAlerts(ctx context.Context, req *mcpsdk.CallToolRequest, i
 	}
 	// Scope goes INTO the query. Without it, omitting host_id would hand back
 	// every host's alerts regardless of what this principal may reach.
-	if ids, all := h.scopedHostIDs(ctx, p); !all {
+	if ids, all := h.scopedHostIDs(ctx, p, "alerts", false); !all {
 		q.HostIDs = ids
 	}
 	if in.HostID != 0 {
@@ -231,7 +231,14 @@ func (h *handler) acknowledgeAlert(ctx context.Context, req *mcpsdk.CallToolRequ
 //
 // Both constraints apply: the user's own reach AND the token's narrowing, since a
 // token can only ever reduce its owner's rights.
-func (h *handler) scopedHostIDs(ctx context.Context, p *principal) ([]int64, bool) {
+//
+// The user's reach is that of ONE section's grant (with write, its write reach),
+// never the union over every section: reach in "containers" says nothing about
+// what the caller may see in "alerts" or "audit" (GHSA-8p2j-cx9q-w3xj).
+func (h *handler) scopedHostIDs(ctx context.Context, p *principal, section string, write bool) ([]int64, bool) {
+	if write && p.roOnly {
+		return h.localHostIDs(ctx), false // a read-only token writes nowhere
+	}
 	// Admins first: they bypass roles entirely, so they have no grants and
 	// ReachableHosts would report "no hosts" for them — which would have hidden
 	// every remote host's alerts from the one principal allowed to see all of
@@ -243,7 +250,7 @@ func (h *handler) scopedHostIDs(ctx context.Context, p *principal) ([]int64, boo
 		return append(h.localHostIDs(ctx), p.hosts...), false
 	}
 
-	hosts, all, err := h.deps.Store.ReachableHosts(ctx, p.user)
+	hosts, all, err := h.deps.Store.SectionHosts(ctx, p.user, section, write)
 	if err != nil {
 		return h.localHostIDs(ctx), false // fail closed: the local daemon only
 	}

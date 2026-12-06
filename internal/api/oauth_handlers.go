@@ -429,6 +429,15 @@ func (s *Server) sessionClaims(r *http.Request) *auth.Claims {
 	if err != nil {
 		return nil
 	}
+	// The consent routes sit outside RequireSession, so they must run its
+	// liveness checks themselves: a signature and an expiry say nothing about a
+	// session that was logged out, revoked or ended by a password change. Without
+	// this a stolen cookie the victim had already revoked could still approve an
+	// OAuth client and walk away with an MCP access + refresh token
+	// (GHSA-vxg7-3xw7-pw53).
+	if !s.mw.SessionLive(r.Context(), claims) {
+		return nil
+	}
 	return claims
 }
 

@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"net/url"
+	"strings"
 	"time"
 )
 
@@ -74,9 +77,26 @@ func (s *Store) HostByID(ctx context.Context, id int64) (*Host, error) {
 	return &h, nil
 }
 
+// ErrLocalHostReserved refuses creating a second `kind = 'local'` row.
+var ErrLocalHostReserved = errors.New("the local host is built in and can't be added; add a tcp or ssh host instead")
+
 // CreateHost inserts a new host and returns its ID. The TLS private key is
 // encrypted at rest (CA and client cert are public, so they're stored as-is).
+//
+// It refuses `kind = 'local'`. A local row is not just another host: host 0
+// means "the local row", and every scope check treats host 0 (and the local
+// row's id, via NormalizeHostID) as always in reach. So whoever could add a
+// local row — with any address, or simply sorting first — decided where every
+// request that names no host went, an admin's deploy included
+// (GHSA-9cp3-6qrv-wpvq). EnsureLocalHost is the only way a local row is made.
 func (s *Store) CreateHost(ctx context.Context, h *Host) (int64, error) {
+	if h.Kind == "local" || h.Kind == "" {
+		return 0, ErrLocalHostReserved
+	}
+	return s.insertHost(ctx, h)
+}
+
+func (s *Store) insertHost(ctx context.Context, h *Host) (int64, error) {
 	key := h.TLSKey
 	if key != "" && s.cipher != nil {
 		enc, err := s.cipher.Encrypt(key)
@@ -189,8 +209,177 @@ func (s *Store) EnsureLocalHost(ctx context.Context) error {
 	if n > 0 {
 		return nil
 	}
-	_, err := s.CreateHost(ctx, &Host{Name: "local", Kind: "local"})
+	_, err := s.insertHost(ctx, &Host{Name: "local", Kind: "local"})
 	return err
+}
+
+// MigrateStrayLocalHosts converts the extra `kind = 'local'` rows an older
+// database may hold — any local row other than host 0 (the lowest id) that
+// carries an address — into ordinary remote hosts. CreateHost used to accept
+// such rows and buildClient used to dial their address, so they were a
+// rootless/podman socket or another daemon in all but name. Since local rows
+// always use the default socket, leaving them alone would silently send their
+// projects to a different daemon under the old name.
+//
+//   - a unix:// or tcp:// address becomes kind 'tcp' with the same address:
+//     the daemon it always reached, now as a remote host with its own scope
+//     (it no longer counts as the shared local host every user can see);
+//   - any other address cannot be dialled as a tcp host, so the row becomes
+//     kind 'tcp' AND disabled, shown as disabled on the Hosts page until an
+//     admin re-adds it correctly;
+//   - envTLS says the process environment carries Docker TLS settings
+//     (DOCKER_TLS_VERIFY / DOCKER_CERT_PATH). A local row's client took its TLS
+//     from there, while a tcp host's TLS comes only from its stored PEMs, so a
+//     tcp:// row converted as is would dial the daemon in plain HTTP. It is
+//     disabled instead, for an admin to re-add with its certificates (key files
+//     are not copied into the database behind their back).
+//
+// Maintenance windows aimed at a stray local row were stored with host 0 (every
+// local row normalised to it), so they keep covering the real local daemon and
+// no longer cover the converted host. Which ones were meant for it can't be
+// told, so when anything is converted every window naming host 0 is listed for
+// review.
+//
+// It returns one line per migrated row or window to review, for the startup
+// log. Idempotent.
+func (s *Store) MigrateStrayLocalHosts(ctx context.Context, envTLS bool) ([]string, error) {
+	primary, err := s.LocalHostID(ctx)
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `SELECT id, name, address FROM hosts WHERE kind = 'local' AND id != ? AND address != '' ORDER BY id`, primary)
+	if err != nil {
+		return nil, err
+	}
+	type stray struct {
+		id         int64
+		name, addr string
+	}
+	var found []stray
+	for rows.Next() {
+		var h stray
+		if err := rows.Scan(&h.id, &h.name, &h.addr); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		found = append(found, h)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, h := range found {
+		if envTLS && strings.HasPrefix(h.addr, "tcp://") && dialableDockerAddress(h.addr) {
+			if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp', disabled = 1 WHERE id = ?`, h.id); err != nil {
+				return nil, err
+			}
+			out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q, reached with the TLS settings in DOCKER_TLS_VERIFY/DOCKER_CERT_PATH; converted to a tcp host and DISABLED so it is not dialled without TLS — delete it and add it again with its CA, certificate and key", h.id, h.name, h.addr))
+			continue
+		}
+		if dialableDockerAddress(h.addr) {
+			if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp' WHERE id = ?`, h.id); err != nil {
+				return nil, err
+			}
+			out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q; converted to a tcp host with that address", h.id, h.name, h.addr))
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp', disabled = 1 WHERE id = ?`, h.id); err != nil {
+			return nil, err
+		}
+		out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q, which is not a unix:// or tcp:// URL; converted to a tcp host and DISABLED — delete it and add the daemon again", h.id, h.name, h.addr))
+	}
+	if len(found) > 0 {
+		windows, err := maintenanceWindowsOnHost0(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		for _, w := range windows {
+			out = append(out, fmt.Sprintf("maintenance window %d (%q) covers the local host (host 0); a window set up for a converted host was stored that way, so it still silences the local daemon and not the converted host — review it", w.id, w.name))
+		}
+	}
+	return out, tx.Commit()
+}
+
+type windowRef struct {
+	id   int64
+	name string
+}
+
+// maintenanceWindowsOnHost0 lists the maintenance windows whose host list names
+// host 0. A window with no host list covers every host and is not listed.
+func maintenanceWindowsOnHost0(ctx context.Context, tx *sql.Tx) ([]windowRef, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, name, host_ids FROM maintenance_windows ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []windowRef
+	for rows.Next() {
+		var w windowRef
+		var raw string
+		if err := rows.Scan(&w.id, &w.name, &raw); err != nil {
+			return nil, err
+		}
+		if containsInt64(unmarshalIDs(raw), 0) {
+			out = append(out, w)
+		}
+	}
+	return out, rows.Err()
+}
+
+// dialableDockerAddress reports whether addr is a unix:// socket path or a
+// tcp://host:port URL, the two forms a tcp host (client.WithHost) dials.
+func dialableDockerAddress(addr string) bool {
+	u, err := url.Parse(addr)
+	if err != nil {
+		return false
+	}
+	switch u.Scheme {
+	case "unix":
+		return u.Host == "" && strings.HasPrefix(u.Path, "/") && len(u.Path) > 1
+	case "tcp":
+		return u.Hostname() != "" && u.Port() != "" && (u.Path == "" || u.Path == "/")
+	}
+	return false
+}
+
+// LocalHostWarnings describes local rows that don't look like the one
+// EnsureLocalHost creates: more than one, or one with an address. Both could
+// only come from an older database (CreateHost refuses local rows now). They
+// are harmless — a local row always uses the default socket and host 0 is the
+// lowest-id local row — but an operator should know they are there.
+func (s *Store) LocalHostWarnings(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name, address FROM hosts WHERE kind = 'local' ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	n := 0
+	for rows.Next() {
+		var id int64
+		var name, addr string
+		if err := rows.Scan(&id, &name, &addr); err != nil {
+			return nil, err
+		}
+		n++
+		if n > 1 {
+			out = append(out, fmt.Sprintf("host %d (%q) is an extra local host; it is the same local daemon as host %s — delete it", id, name, "0"))
+		}
+		if addr != "" {
+			out = append(out, fmt.Sprintf("local host %d (%q) has address %q, which is ignored: a local host always uses the default Docker socket (DOCKER_HOST)", id, name, addr))
+		}
+	}
+	return out, rows.Err()
 }
 
 // NormalizeHostID collapses the two ways the local daemon can be named into one.

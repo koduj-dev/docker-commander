@@ -34,7 +34,7 @@ func retargetFixture(t *testing.T) (*Server, *store.Store, int64, int64) {
 	ctx := context.Background()
 	srv := &Server{cfg: config.Config{DataDir: t.TempDir()}, store: st}
 
-	if _, err := st.CreateHost(ctx, &store.Host{Name: "local", Kind: "local"}); err != nil {
+	if err := st.EnsureLocalHost(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.CreateHost(ctx, &store.Host{Name: "prod", Kind: "tcp", Address: "127.0.0.1:2376"}); err != nil {

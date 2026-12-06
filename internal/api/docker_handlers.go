@@ -32,7 +32,10 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 	health := s.monitor.HostHealth()
 	// Hosts outside the caller's scope are not listed: the list carries names and
 	// addresses, and showing a host you can neither reach nor act on is the leak
-	// per-host scoping exists to prevent.
+	// per-host scoping exists to prevent. Deliberately the reach across all
+	// sections, not just the "hosts" grant: this list also feeds the host
+	// switcher, and a host the caller may operate on in another section (e.g.
+	// containers everywhere) is not a secret to them.
 	visible := s.visibleHosts(r)
 	// Shape a safe view; never leak TLS key material to the client.
 	out := make([]map[string]any, 0, len(hosts))
@@ -308,14 +311,15 @@ func (s *Server) handleBulkPullImages(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Dev {
 		opts.InsecureSkipVerify = true
 	}
-	conn, err := websocket.Accept(w, r, opts)
+	conn, sessCtx, stopWatch, err := s.acceptWS(w, r, opts)
 	if err != nil {
 		return
 	}
 	defer conn.CloseNow()
+	defer stopWatch()
 	conn.SetReadLimit(maxBulkPullRequestBytes)
 
-	ctx, cancel := context.WithCancel(r.Context())
+	ctx, cancel := context.WithCancel(sessCtx)
 	defer cancel()
 
 	send := func(f bulkPullFrame) {
@@ -810,9 +814,10 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 	}
 	before, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
 	// The reader's host scope goes into the query, ahead of the limit; see
-	// RecentAudit. visibleHostIDs includes 0 (entries with no host) and the local
-	// daemon by both of its names.
-	ids, all := s.visibleHostIDs(r)
+	// RecentAudit. The scope is the "audit" grant's own hosts, not reach in
+	// other sections (GHSA-8p2j-cx9q-w3xj); it includes 0 (entries with no host)
+	// and the local daemon by both of its names.
+	ids, all := s.sectionHostIDs(r, "audit", false)
 	entries, err := s.store.RecentAudit(r.Context(), limit, before, ids, all)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "could not read audit log")
@@ -822,10 +827,9 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 	// describe activity on hosts the reader was scoped away from — the same leak
 	// as the alert feed, in a section that is itself authority-level. Entries with
 	// no host dimension (host 0) stay visible to everyone who holds "audit".
-	visible := s.visibleHosts(r)
 	shown := make([]store.AuditEntry, 0, len(entries))
 	for _, e := range entries {
-		if visible(e.HostID) {
+		if all || containsInt64(ids, e.HostID) {
 			shown = append(shown, e)
 		}
 	}

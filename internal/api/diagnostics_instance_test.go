@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -393,5 +394,74 @@ func TestGatherInstanceEnv_DisabledLocalHostIsNotContacted(t *testing.T) {
 	}
 	if r := checkDockerAccess(e); r.Status != docker.CheckSkipped {
 		t.Errorf("Local Docker access = %s %q, want skipped", r.Status, r.Message)
+	}
+}
+
+// An older version dialled an address stored on the local host; now it is
+// ignored (the local host is always DOCKER_HOST or the default socket). The
+// Local Docker access check says so instead of passing quietly.
+func TestCheckDockerAccess_IgnoredLocalAddress(t *testing.T) {
+	e := baseEnv()
+	e.localAddress = "unix:///run/user/1000/podman/podman.sock"
+	r := checkDockerAccess(e)
+	if r.Status != docker.CheckWarn || !strings.Contains(r.Message, "ignored") {
+		t.Errorf("connected + stored address = %s %q, want warn … ignored", r.Status, r.Message)
+	}
+	if !hasDetail(r, "podman.sock") || !hasDetail(r, "TCP host") {
+		t.Errorf("details = %v, want the address and the fix", r.Details)
+	}
+
+	e.dockerErr = errors.New("connection refused")
+	if r := checkDockerAccess(e); r.Status != docker.CheckFail || !hasDetail(r, "podman.sock") {
+		t.Errorf("unreachable + stored address = %s %v, want fail with the address explained", r.Status, r.Details)
+	}
+
+	e = baseEnv()
+	e.localAddress = "unix:///x.sock"
+	e.localDisabled = true
+	if r := checkDockerAccess(e); r.Status != docker.CheckSkipped || len(r.Details) != 0 {
+		t.Errorf("disabled local host = %s %v, want skipped with no details", r.Status, r.Details)
+	}
+}
+
+// Gathering reads the local host as host 0 (the lowest-id local row), with its
+// stored address — not whichever local row sorts first by name. Here an enabled
+// alias row named "aaa" sorts first; picking it would call the nil Docker
+// manager and panic.
+func TestGatherInstanceEnv_ReadsHost0AndItsAddress(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "dc.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ctx := context.Background()
+	if err := st.EnsureLocalHost(ctx); err != nil {
+		t.Fatal(err)
+	}
+	id, err := st.LocalHostID(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetHostDisabled(ctx, id, true); err != nil { // not contacted
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { raw.Close() })
+	if _, err := raw.ExecContext(ctx, `UPDATE hosts SET address = 'unix:///run/podman/podman.sock' WHERE id = ?`, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, `INSERT INTO hosts (name, kind, address, created_at) VALUES ('aaa', 'local', '', '2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	u := newUpdateChecker("1.7.4", true, true)
+	u.precheck = func() error { return nil }
+	srv := &Server{store: st, update: u} // docker: nil on purpose
+	e := srv.gatherInstanceEnv(ctx)
+	if !e.hasLocal || !e.localDisabled || e.localAddress != "unix:///run/podman/podman.sock" {
+		t.Errorf("hasLocal=%v localDisabled=%v localAddress=%q; want host 0's row", e.hasLocal, e.localDisabled, e.localAddress)
 	}
 }
