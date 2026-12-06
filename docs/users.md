@@ -141,6 +141,10 @@ the section's write access without a host limit:
 - **adding a host** (*hosts*);
 - a **maintenance window** that covers every host (*alerts*).
 
+Changing a host's **connection settings** (its address or TLS certificates) is
+admin only, whatever the role: the host keeps its id, so its projects and every
+user's deploys would follow the new address.
+
 Previewing a template and testing a registry login change nothing and stay
 available within a host limit. The built-in *Operator* role has no host limit,
 so it is not affected.

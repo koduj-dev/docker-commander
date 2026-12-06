@@ -338,7 +338,7 @@ func (s *Server) applyRecoveryBundle(ctx context.Context, m *recoveryManifest, z
 		id, err := s.store.CreateHost(ctx, &store.Host{
 			Name: rh.Name, Kind: rh.Kind, Address: rh.Address,
 			TLSCA: rh.TLSCA, TLSCert: rh.TLSCert, TLSKey: rh.TLSKey,
-			AlertEmail: rh.AlertEmail, Disabled: rh.Disabled,
+			AlertEmail: rh.AlertEmail, Disabled: rh.Disabled, Quarantine: rh.Quarantine, QuarantineCode: rh.QuarantineCode,
 		})
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("host %q could not be created: %s", rh.Name, err))

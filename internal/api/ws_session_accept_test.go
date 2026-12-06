@@ -83,9 +83,22 @@ type fakeEpochs struct {
 	mu      sync.Mutex
 	failing int // this many next calls fail
 	gone    bool
+	// hang makes SessionEpoch block until its context ends; hangHard makes
+	// it ignore the context and block until release closes (a driver call
+	// that doesn't honour its deadline).
+	hang     bool
+	hangHard chan struct{}
 }
 
-func (f *fakeEpochs) SessionEpoch(context.Context, int64) (int64, error) {
+func (f *fakeEpochs) SessionEpoch(ctx context.Context, _ int64) (int64, error) {
+	if f.hangHard != nil {
+		<-f.hangHard
+		return 0, errors.New("released")
+	}
+	if f.hang {
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failing > 0 {
@@ -181,6 +194,32 @@ func TestWS_PersistentStoreErrorsCloseTheSocketEventually(t *testing.T) {
 	conn := acceptWSServer(t, &fakeEpochs{failing: 1 << 30}, liveClaims())
 	if code, ok := closedWithin(conn, 2*time.Second); !ok || code != websocket.StatusPolicyViolation {
 		t.Errorf("SECURITY: a socket whose session can never be verified stayed open (closed=%v code=%v)", ok, code)
+	}
+}
+
+// Codex review 2026-12-06 #12: a session check that hangs must count as a
+// failed check. It used to wait on the socket's own context, so one stuck query
+// stopped the watchdog for as long as the socket lived.
+func TestPen_WS_HungSessionCheckCountsAsAFailure(t *testing.T) {
+	old := wsSessionCheckTimeout
+	wsSessionCheckTimeout = 30 * time.Millisecond
+	t.Cleanup(func() { wsSessionCheckTimeout = old })
+	conn := acceptWSServer(t, &fakeEpochs{hang: true}, liveClaims())
+	if code, ok := closedWithin(conn, 2*time.Second); !ok || code != websocket.StatusPolicyViolation {
+		t.Errorf("SECURITY: a socket whose session check hangs stayed open (closed=%v code=%v)", ok, code)
+	}
+}
+
+// Even a store call that ignores its deadline must not keep a socket open past
+// its token's expiry.
+func TestPen_WS_ExpiryHoldsEvenIfTheCheckNeverReturns(t *testing.T) {
+	c := liveClaims()
+	c.ExpiresAt = jwt.NewNumericDate(time.Now().Add(2 * time.Second))
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	conn := acceptWSServer(t, &fakeEpochs{hangHard: release}, c)
+	if code, ok := closedWithin(conn, 4*time.Second); !ok || code != websocket.StatusPolicyViolation {
+		t.Errorf("SECURITY: a socket outlived its token while the session check hung (closed=%v code=%v)", ok, code)
 	}
 }
 

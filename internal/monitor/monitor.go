@@ -132,10 +132,12 @@ func (m *Monitor) monitoredHosts(ctx context.Context) []store.Host {
 		return []store.Host{{ID: 0, Name: "local"}}
 	}
 	// Skip hosts the operator has disabled — the monitor stops watching events
-	// and sampling stats for them (e.g. a laptop that's offline).
+	// and sampling stats for them (e.g. a laptop that's offline) — and
+	// quarantined ones, which are refused every connection anyway: watching
+	// them would only raise "unreachable" alerts, even after one is enabled.
 	out := make([]store.Host, 0, len(hosts))
 	for _, h := range hosts {
-		if !h.Disabled {
+		if !h.Disabled && h.Quarantine == "" {
 			out = append(out, h)
 		}
 	}
