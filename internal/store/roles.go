@@ -231,9 +231,15 @@ func writeRoleGrantsTx(ctx context.Context, tx *sql.Tx, roleID int64, sections [
 	return replaceRoleHostsTx(ctx, tx, roleID, hostIDs)
 }
 
+// rowQuerier is what the role readers need: *sql.DB or *sql.Tx.
+type rowQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 // roleHosts returns a role's host scope. An empty slice means every host.
-func (s *Store) roleHosts(ctx context.Context, roleID int64) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx,
+func roleHosts(ctx context.Context, q rowQuerier, roleID int64) ([]int64, error) {
+	rows, err := q.QueryContext(ctx,
 		`SELECT host_id FROM role_hosts WHERE role_id = ? ORDER BY host_id`, roleID)
 	if err != nil {
 		return nil, err
@@ -252,8 +258,16 @@ func (s *Store) roleHosts(ctx context.Context, roleID int64) ([]int64, error) {
 
 // ListRoles returns every role with its grants, ordered built-ins first then by
 // name (mirroring how Templates lists built-in presets ahead of user ones).
+//
+// One read transaction, so each role's sections and host scope are the same
+// version of it (see RoleByID).
 func (s *Store) ListRoles(ctx context.Context) ([]Role, error) {
-	rows, err := s.db.QueryContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx,
 		`SELECT id, name, description, builtin FROM roles ORDER BY builtin DESC, name`)
 	if err != nil {
 		return nil, err
@@ -272,13 +286,14 @@ func (s *Store) ListRoles(ctx context.Context) ([]Role, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	rows.Close()
 	for i := range out {
-		secs, err := s.roleSections(ctx, out[i].ID)
+		secs, err := roleSections(ctx, tx, out[i].ID)
 		if err != nil {
 			return nil, err
 		}
 		out[i].Sections = secs
-		hosts, err := s.roleHosts(ctx, out[i].ID)
+		hosts, err := roleHosts(ctx, tx, out[i].ID)
 		if err != nil {
 			return nil, err
 		}
@@ -287,11 +302,24 @@ func (s *Store) ListRoles(ctx context.Context) ([]Role, error) {
 	return out, nil
 }
 
+// roleReadBetween is a test seam: called inside RoleByID between reading a
+// role's sections and its host scope. nil in production.
+var roleReadBetween func()
+
 // RoleByID looks up one role with its grants.
+//
+// The row, its sections and its host scope are read in one transaction: an
+// UpdateRole committing between separate reads returned the new sections with
+// the old scope, and Duplicate would have saved that mixed role for good.
 func (s *Store) RoleByID(ctx context.Context, id int64) (*Role, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
 	var r Role
 	var builtin int
-	err := s.db.QueryRowContext(ctx,
+	err = tx.QueryRowContext(ctx,
 		`SELECT id, name, description, builtin FROM roles WHERE id = ?`, id).
 		Scan(&r.ID, &r.Name, &r.Description, &builtin)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -301,12 +329,15 @@ func (s *Store) RoleByID(ctx context.Context, id int64) (*Role, error) {
 		return nil, err
 	}
 	r.Builtin = builtin != 0
-	secs, err := s.roleSections(ctx, r.ID)
+	secs, err := roleSections(ctx, tx, r.ID)
 	if err != nil {
 		return nil, err
 	}
 	r.Sections = secs
-	hosts, err := s.roleHosts(ctx, r.ID)
+	if roleReadBetween != nil {
+		roleReadBetween()
+	}
+	hosts, err := roleHosts(ctx, tx, r.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -314,8 +345,8 @@ func (s *Store) RoleByID(ctx context.Context, id int64) (*Role, error) {
 	return &r, nil
 }
 
-func (s *Store) roleSections(ctx context.Context, roleID int64) ([]RoleSection, error) {
-	rows, err := s.db.QueryContext(ctx,
+func roleSections(ctx context.Context, q rowQuerier, roleID int64) ([]RoleSection, error) {
+	rows, err := q.QueryContext(ctx,
 		`SELECT section, write FROM role_sections WHERE role_id = ? ORDER BY section`, roleID)
 	if err != nil {
 		return nil, err
@@ -425,15 +456,36 @@ func (s *Store) DeleteRole(ctx context.Context, id int64) error {
 	if cfg.FallbackRoleID == id {
 		return ErrRoleInUseAsFallback
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM user_roles WHERE role_id = ?`, id); err != nil {
+	// One transaction. Separate deletes could stop half way — the role still
+	// listed but holding no users, or worse, its host scope gone while its
+	// sections stay, which reads as "every host". role_sections goes too: it
+	// used to be left behind, and a later role reusing the id inherited it.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM role_hosts WHERE role_id = ?`, id); err != nil {
-		return err
+	defer func() { _ = tx.Rollback() }()
+	for i, q := range []string{
+		`DELETE FROM user_roles WHERE role_id = ?`,
+		`DELETE FROM role_hosts WHERE role_id = ?`,
+		`DELETE FROM role_sections WHERE role_id = ?`,
+		`DELETE FROM roles WHERE id = ?`,
+	} {
+		if _, err := tx.ExecContext(ctx, q, id); err != nil {
+			return err
+		}
+		if i == 0 && roleDeleteBetween != nil {
+			if err := roleDeleteBetween(); err != nil {
+				return err
+			}
+		}
 	}
-	_, err = s.db.ExecContext(ctx, `DELETE FROM roles WHERE id = ?`, id)
-	return err
+	return tx.Commit()
 }
+
+// roleDeleteBetween is a test seam: called inside DeleteRole's transaction
+// after the first delete. nil in production.
+var roleDeleteBetween func() error
 
 // ExistingRoleIDs filters ids down to the ones that still name a role, keeping
 // the caller's order. Used when applying LDAP mappings, where an id can outlive

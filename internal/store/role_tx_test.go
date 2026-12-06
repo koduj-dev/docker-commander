@@ -193,3 +193,97 @@ func TestParseHostList(t *testing.T) {
 		t.Error("a malformed id must be an error, not a silently unscoped role")
 	}
 }
+
+// RoleByID read a role's sections and its host scope in two queries; an
+// UpdateRole committing between them returned the new sections with the old
+// scope (and Duplicate saved that mixed role).
+func TestRoleByID_ConcurrentUpdateIsNotMixed(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ctx := context.Background()
+	id, err := st.CreateRole(ctx, &Role{Name: "R", Sections: []RoleSection{{Section: "containers"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	roleReadBetween = func() {
+		roleReadBetween = nil
+		go func() {
+			done <- st.UpdateRole(ctx, id, "R", "", []RoleSection{{Section: "containers", Write: true}}, []int64{7})
+		}()
+		select {
+		case err := <-done:
+			done <- err
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	t.Cleanup(func() { roleReadBetween = nil })
+
+	r, err := st.RoleByID(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	write := len(r.Sections) == 1 && r.Sections[0].Write
+	if write && len(r.HostIDs) == 0 {
+		t.Fatalf("SECURITY: RoleByID returned the new write section with the old every-host scope: %+v", r)
+	}
+	if !write && len(r.HostIDs) != 0 {
+		t.Fatalf("RoleByID returned the old section with the new scope: %+v", r)
+	}
+}
+
+// DeleteRole removes the role, its users' assignments, its host scope AND its
+// sections, all or nothing.
+func TestDeleteRole_AllOrNothing(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ctx := context.Background()
+	id, err := st.CreateRole(ctx, &Role{Name: "R", Sections: []RoleSection{{Section: "containers", Write: true}}, HostIDs: []int64{7}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, err := st.CreateUser(ctx, &User{Username: "u", Role: "user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetUserRoles(ctx, uid, []int64{id}); err != nil {
+		t.Fatal(err)
+	}
+
+	roleDeleteBetween = func() error { return errors.New("injected failure mid-delete") }
+	t.Cleanup(func() { roleDeleteBetween = nil })
+	if err := st.DeleteRole(ctx, id); err == nil {
+		t.Fatal("expected the injected failure")
+	}
+	r, err := st.RoleByID(ctx, id)
+	if err != nil {
+		t.Fatalf("a failed delete removed the role: %v", err)
+	}
+	if len(r.HostIDs) != 1 || len(r.Sections) != 1 {
+		t.Fatalf("SECURITY: a failed delete left a partial role: %+v", r)
+	}
+	if roles, _ := st.RolesForUser(ctx, uid); len(roles) != 1 {
+		t.Fatalf("a failed delete dropped the user's assignment: %+v", roles)
+	}
+
+	roleDeleteBetween = nil
+	if err := st.DeleteRole(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM role_sections WHERE role_id = ?`, id).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("SECURITY: %d role_sections rows outlived their role (a role reusing the id would inherit them)", n)
+	}
+}
