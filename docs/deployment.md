@@ -659,9 +659,12 @@ existing installation, so a mistyped path can't destroy one.
 The archive is unpacked into a staging folder first; a corrupt or rejected
 archive leaves the installation as it was. Only then is the old installation
 **moved aside, not deleted**: its database, the database's `-wal`/`-shm` files
-and every folder the archive brings (`projects/`, `project-templates/`,
-`project-revisions/`) go into `pre-restore-<time>-…/` in the data dir, and the
-restore names that folder. Delete it once the restored installation works. The
+and its `projects/`, `project-templates/` and `project-revisions/` (whether or
+not the archive has them) go into `pre-restore-<time>-…/` in the data dir, and
+the restore names that folder. If any step fails, everything already moved is
+put back and the restore says nothing changed. Restored folders take the mode
+of the ones they replace, and when the restore runs as root, their owner too,
+so a `sudo` restore leaves the service account able to write them. Delete it once the restored installation works. The
 leftover `-wal` of a crashed server matters here: SQLite would otherwise replay
 it over the restored database and silently open the old data. Project folders
 are replaced, not merged, so no file of an old project lands in a restored one.

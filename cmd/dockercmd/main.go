@@ -301,6 +301,9 @@ func runBackupAction(action, file string, wantPassphrase bool) error {
 		force := hasFlag("-force", "--force")
 		rep, err := backup.RestoreWithReport(file, dataDir, passphrase, force)
 		if err != nil {
+			if rep != nil && rep.MovedAside != "" {
+				fmt.Printf("The previous installation (what could not be put back) is in %s.\n", rep.MovedAside)
+			}
 			return err
 		}
 		fmt.Printf("restored %s into %s\n", file, dataDir)

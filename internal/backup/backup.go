@@ -210,6 +210,11 @@ func addTree(tw *tar.Writer, dataRoot *os.Root, dataDir, prefix string, rep *Rep
 		return err
 	}
 	defer rt.Close()
+	// The folder itself goes in even when empty, so the archive says "this
+	// install had an (empty) projects/" rather than nothing at all.
+	if _, err := addOne(tw, nil, prefix, fi); err != nil {
+		return err
+	}
 	return fs.WalkDir(rt.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -398,37 +403,73 @@ func RestoreWithReport(archive, dataDir, pass string, force bool) (*RestoreRepor
 }
 
 // swapIn replaces the installation in dataDir with the one unpacked in staging.
+//
+// It is all or nothing: if any step fails, everything already moved is put back
+// where it was and the error says so. Only if putting back fails too does the
+// report name the pre-restore folder, so the operator can finish by hand.
 func swapIn(dataDir, staging string) (*RestoreReport, error) {
 	entries, err := os.ReadDir(staging)
 	if err != nil {
 		return nil, err
 	}
 	// What the old installation must give up: every top-level name the archive
-	// brings, plus the database's sidecars whenever the archive brings a
-	// database.
+	// brings, the database's sidecars, and every data folder whether or not the
+	// archive has it. A backup whose projects/ was empty, a link, or (in an older
+	// format) missing altogether must still not leave the old folder behind for
+	// the restored database to find (#385).
+	seen := map[string]bool{}
 	var old []string
+	add := func(n string) {
+		if !seen[n] {
+			seen[n] = true
+			old = append(old, n)
+		}
+	}
 	for _, e := range entries {
-		old = append(old, e.Name())
-		if e.Name() == dbFileName {
-			for _, suf := range sqliteSidecars {
-				old = append(old, dbFileName+suf)
+		add(e.Name())
+	}
+	for _, d := range dataDirEntries {
+		add(d)
+	}
+	for _, suf := range sqliteSidecars {
+		add(dbFileName + suf)
+	}
+
+	rep := &RestoreReport{}
+	var asideMoved, swappedIn []string
+	// undo puts everything back; it reports whether that fully worked.
+	undo := func() bool {
+		ok := true
+		for i := len(swappedIn) - 1; i >= 0; i-- {
+			n := swappedIn[i]
+			if err := rename(filepath.Join(dataDir, n), filepath.Join(staging, n)); err != nil {
+				ok = false
 			}
 		}
-	}
-	rep := &RestoreReport{}
-	var moved []string
-	rollback := func() {
-		for i := len(moved) - 1; i >= 0; i-- {
-			_ = os.Rename(filepath.Join(rep.MovedAside, moved[i]), filepath.Join(dataDir, moved[i]))
+		for i := len(asideMoved) - 1; i >= 0; i-- {
+			n := asideMoved[i]
+			if err := rename(filepath.Join(rep.MovedAside, n), filepath.Join(dataDir, n)); err != nil {
+				ok = false
+			}
 		}
-		_ = os.Remove(rep.MovedAside)
+		if ok && rep.MovedAside != "" {
+			_ = os.Remove(rep.MovedAside)
+			rep.MovedAside = ""
+		}
+		return ok
 	}
+	fail := func(err error) (*RestoreReport, error) {
+		if undo() {
+			return rep, fmt.Errorf("%w — nothing was changed", err)
+		}
+		return rep, fmt.Errorf("%w — and putting the previous installation back failed too: what could not be moved back is in %s", err, rep.MovedAside)
+	}
+
 	for _, name := range old {
 		if _, err := os.Lstat(filepath.Join(dataDir, name)); errors.Is(err, fs.ErrNotExist) {
 			continue
 		} else if err != nil {
-			rollback()
-			return nil, err
+			return fail(err)
 		}
 		if rep.MovedAside == "" {
 			aside, err := os.MkdirTemp(dataDir, "pre-restore-"+time.Now().UTC().Format("20060102-150405")+"-")
@@ -439,19 +480,33 @@ func swapIn(dataDir, staging string) (*RestoreReport, error) {
 		}
 		// Rename moves a symlink itself, never what it points at, and fails on a
 		// mount point — in both cases the old data stays where it is.
-		if err := os.Rename(filepath.Join(dataDir, name), filepath.Join(rep.MovedAside, name)); err != nil {
-			rollback()
-			return nil, fmt.Errorf("backup: cannot move the existing %s aside (is it a mount point?) — move it away yourself or restore into an empty data dir: %w", name, err)
+		if err := rename(filepath.Join(dataDir, name), filepath.Join(rep.MovedAside, name)); err != nil {
+			return fail(fmt.Errorf("backup: cannot move the existing %s aside (is it a mount point?) — move it away yourself or restore into an empty data dir: %w", name, err))
 		}
-		moved = append(moved, name)
+		asideMoved = append(asideMoved, name)
 	}
 	for _, e := range entries {
-		if err := os.Rename(filepath.Join(staging, e.Name()), filepath.Join(dataDir, e.Name())); err != nil {
-			return rep, fmt.Errorf("backup: restoring %s: %w (the previous installation is in %s)", e.Name(), err, rep.MovedAside)
+		if err := rename(filepath.Join(staging, e.Name()), filepath.Join(dataDir, e.Name())); err != nil {
+			return fail(fmt.Errorf("backup: restoring %s: %w", e.Name(), err))
 		}
+		swappedIn = append(swappedIn, e.Name())
+	}
+	// A restore run as root over an install owned by the service account would
+	// otherwise leave root-owned 0700 folders the server can't write to.
+	for _, e := range entries {
+		from := dataDir
+		if seen[e.Name()] && rep.MovedAside != "" {
+			if _, err := os.Lstat(filepath.Join(rep.MovedAside, e.Name())); err == nil {
+				from = filepath.Join(rep.MovedAside, e.Name())
+			}
+		}
+		inheritOwnership(from, filepath.Join(dataDir, e.Name()), from != dataDir)
 	}
 	return rep, nil
 }
+
+// rename is os.Rename; a test swaps it to inject a failure mid-swap.
+var rename = os.Rename
 
 // checkTarget refuses to clobber an existing installation without --force.
 func checkTarget(dataDir string, force bool) error {

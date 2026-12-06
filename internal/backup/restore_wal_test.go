@@ -2,8 +2,10 @@ package backup
 
 import (
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -135,9 +137,118 @@ func TestRestoreForceReplacesProjectFoldersInsteadOfMerging(t *testing.T) {
 	if got := read(t, filepath.Join(rep.MovedAside, "projects", "shop", "compose.override.yml")); !strings.Contains(got, "evil") {
 		t.Errorf("the old project folder should be kept aside, got %q", got)
 	}
-	// project-revisions is not in this archive, so the existing one stays.
-	if _, err := os.Stat(filepath.Join(dataDir, "project-revisions", "9", "r.zip")); err != nil {
-		t.Errorf("a folder the archive doesn't bring must not be touched: %v", err)
+	// project-revisions is not in this archive, but its old content belongs to
+	// the replaced install: it is moved aside too, never left for the restored
+	// database to find.
+	if _, err := os.Stat(filepath.Join(dataDir, "project-revisions", "9", "r.zip")); err == nil {
+		t.Error("an old project-revisions/ survived a restore whose archive has none")
+	}
+	if _, err := os.Stat(filepath.Join(rep.MovedAside, "project-revisions", "9", "r.zip")); err != nil {
+		t.Errorf("the old project-revisions/ should be kept aside: %v", err)
+	}
+}
+
+// #385: a source install with an EMPTY projects/ wrote no entry for it, so the
+// restore kept the target's old project folders.
+func TestRestoreFromEmptyProjectsReplacesOldProjects(t *testing.T) {
+	src := t.TempDir()
+	mustWrite(t, filepath.Join(src, dbFileName), "x")
+	if err := os.MkdirAll(filepath.Join(src, "projects"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(t.TempDir(), "b.tar.gz")
+	if _, err := Create(src, archive, fakeDB{"NEW"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	mustWrite(t, filepath.Join(dataDir, dbFileName), "OLD")
+	mustWrite(t, filepath.Join(dataDir, "projects", "1", "compose.yml"), "old")
+	if _, err := RestoreWithReport(archive, dataDir, "", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "projects", "1")); err == nil {
+		t.Fatal("an old project folder survived a restore of an install with no projects")
+	}
+	if fi, err := os.Stat(filepath.Join(dataDir, "projects")); err != nil || !fi.IsDir() {
+		t.Errorf("the (empty) projects/ of the backup should be restored: %v", err)
+	}
+}
+
+// #385: a rename failing halfway through putting the restored entries in place
+// must put everything back — the deferred cleanup of the staging folder used
+// to delete what had not been moved yet, leaving half an installation.
+func TestRestoreFailingMidSwapPutsEverythingBack(t *testing.T) {
+	src := seedDataDir(t)
+	archive := filepath.Join(t.TempDir(), "b.tar.gz")
+	if _, err := Create(src, archive, fakeDB{"NEW"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	mustWrite(t, filepath.Join(dataDir, dbFileName), "LIVE")
+	mustWrite(t, filepath.Join(dataDir, "projects", "shop", "compose.yml"), "live")
+
+	// Fail the LAST rename out of the staging folder (phase two), after the
+	// database and project-templates/ are already in place.
+	rename = func(from, to string) error {
+		if strings.Contains(from, ".restore-") && filepath.Base(from) == "projects" {
+			return errors.New("injected")
+		}
+		return os.Rename(from, to)
+	}
+	t.Cleanup(func() { rename = os.Rename })
+
+	rep, err := RestoreWithReport(archive, dataDir, "", true)
+	if err == nil || !strings.Contains(err.Error(), "nothing was changed") {
+		t.Fatalf("want a failure that says it was undone, got %v", err)
+	}
+	if got := read(t, filepath.Join(dataDir, dbFileName)); got != "LIVE" {
+		t.Errorf("database after an undone restore: %q", got)
+	}
+	if got := read(t, filepath.Join(dataDir, "projects", "shop", "compose.yml")); got != "live" {
+		t.Errorf("project after an undone restore: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "project-templates")); err == nil {
+		t.Error("a restored project-templates/ stayed behind after the restore was undone")
+	}
+	if rep != nil && rep.MovedAside != "" {
+		t.Errorf("a fully undone restore should not report a pre-restore folder: %s", rep.MovedAside)
+	}
+	ents, _ := os.ReadDir(dataDir)
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), ".restore-") || strings.HasPrefix(e.Name(), "pre-restore-") {
+			t.Errorf("an undone restore left %s behind", e.Name())
+		}
+	}
+}
+
+// #385: a restore run as root used to leave 0700 folders; the restored folder
+// takes the mode (and, as root, the owner) of the one it replaces.
+func TestRestoreKeepsTheModeOfTheReplacedFolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX modes")
+	}
+	src := seedDataDir(t)
+	archive := filepath.Join(t.TempDir(), "b.tar.gz")
+	if _, err := Create(src, archive, fakeDB{"NEW"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	mustWrite(t, filepath.Join(dataDir, dbFileName), "OLD")
+	if err := os.MkdirAll(filepath.Join(dataDir, "projects"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(dataDir, "projects"), 0o751); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestoreWithReport(archive, dataDir, "", true); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(filepath.Join(dataDir, "projects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o751 {
+		t.Errorf("restored projects/ has mode %o, want the replaced folder's 751", fi.Mode().Perm())
 	}
 }
 
