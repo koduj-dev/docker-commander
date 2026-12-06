@@ -32,8 +32,9 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 	health := s.monitor.HostHealth()
 	// Hosts outside the caller's scope are not listed: the list carries names and
 	// addresses, and showing a host you can neither reach nor act on is the leak
-	// per-host scoping exists to prevent.
-	visible := s.visibleHosts(r)
+	// per-host scoping exists to prevent. Scoped by the "hosts" grant this route
+	// is gated by, not by reach in other sections.
+	visible := s.sectionVisibleHosts(r, "hosts")
 	// Shape a safe view; never leak TLS key material to the client.
 	out := make([]map[string]any, 0, len(hosts))
 	for _, h := range hosts {

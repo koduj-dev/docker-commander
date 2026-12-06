@@ -121,10 +121,16 @@ metrics history is refused even if you know the container id. Per-host views
 (dashboard counts, disk usage, published ports, topology, the events feed) are
 each checked against the host they name.
 
-The alert feed, acknowledging alerts in bulk and the audit log follow the scope
-of **their own** section: your *alerts* grant decides which alerts you see and
-can acknowledge, your *audit* grant which audit entries you see. Reach in another
-section, such as containers on every host, doesn't widen them.
+Each list follows the scope of **its own** section: your *hosts* grant decides
+which hosts are listed, *projects* which projects, *alerts* which alerts you see
+and can acknowledge, *audit* which audit entries, and *containers* whose metrics
+history you can read. Reach in another section, such as containers on every
+host, doesn't widen them.
+
+**Changes that apply to every host need write on every host.** An alert rule
+names no host and runs on all of them, so creating, editing, switching off,
+deleting or importing rules needs *alerts* write without a host limit. The same
+goes for a maintenance window that covers every host.
 
 ## Roles from LDAP groups
 

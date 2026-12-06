@@ -93,6 +93,12 @@ func (s *Server) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---- Alert rules ------------------------------------------------------------
+//
+// A rule names no host: the engine evaluates it on every host. Changing one is
+// therefore a change on every host, and needs alerts write on all of them
+// (requireWriteOnEveryHost) — otherwise alerts write on staging plus alerts read
+// everywhere could disable or delete the rule that pages for production.
+// Listing stays an alerts read: a rule carries no host data.
 
 // alertRuleBody mirrors store.AlertRule but takes config as raw JSON so the
 // type-specific shape passes through untouched.
@@ -122,6 +128,10 @@ func (s *Server) handleListAlertRules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateAlertRule(w http.ResponseWriter, r *http.Request) {
+	if err := s.requireWriteOnEveryHost(r, "alerts"); err != nil {
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
 	var b alertRuleBody
 	if err := decodeJSON(r, &b); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid body")
@@ -151,6 +161,10 @@ func (s *Server) handleCreateAlertRule(w http.ResponseWriter, r *http.Request) {
 // handleUpdateAlertRule replaces a rule's fields (PUT). Toggling enabled keeps
 // using PATCH.
 func (s *Server) handleUpdateAlertRule(w http.ResponseWriter, r *http.Request) {
+	if err := s.requireWriteOnEveryHost(r, "alerts"); err != nil {
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
 	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
 	var b alertRuleBody
 	if err := decodeJSON(r, &b); err != nil {
@@ -178,6 +192,10 @@ func (s *Server) handleUpdateAlertRule(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleToggleAlertRule(w http.ResponseWriter, r *http.Request) {
+	if err := s.requireWriteOnEveryHost(r, "alerts"); err != nil {
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
 	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
 	var body struct {
 		Enabled bool `json:"enabled"`
@@ -194,6 +212,10 @@ func (s *Server) handleToggleAlertRule(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteAlertRule(w http.ResponseWriter, r *http.Request) {
+	if err := s.requireWriteOnEveryHost(r, "alerts"); err != nil {
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
 	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
 	if err := s.store.DeleteAlertRule(r.Context(), id); err != nil {
 		writeErr(w, http.StatusInternalServerError, "could not delete rule")

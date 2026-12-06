@@ -480,3 +480,65 @@ func (s *Server) sectionHostIDs(r *http.Request, section string, write bool) ([]
 	}
 	return ids, false
 }
+
+// sectionVisibleHosts is visibleHosts for ONE section's read reach: a list that
+// belongs to a section (projects, hosts) shows only what that section's grant
+// reaches. Reach in another section must not widen it. Fails closed to the
+// local daemon, like visibleHosts.
+func (s *Server) sectionVisibleHosts(r *http.Request, section string) func(hostID int64) bool {
+	ids, all := s.sectionHostIDs(r, section, false)
+	if all {
+		return func(int64) bool { return true }
+	}
+	set := map[int64]bool{}
+	for _, id := range ids {
+		set[id] = true
+	}
+	return func(hostID int64) bool {
+		return set[hostID] || s.store.NormalizeHostID(r.Context(), hostID) == 0
+	}
+}
+
+// requireWriteOnEveryHost refuses unless the caller may write section on EVERY
+// host. For changes whose effect isn't confined to one host: an alert rule has
+// no host and is evaluated on all of them, so disabling or deleting one from a
+// grant that writes on staging only would silence production too.
+func (s *Server) requireWriteOnEveryHost(r *http.Request, section string) error {
+	claims, ok := auth.ClaimsFrom(r.Context())
+	if !ok {
+		return errors.New("unauthorized")
+	}
+	u, err := s.store.UserByID(r.Context(), claims.UserID)
+	if err != nil {
+		return errors.New("unauthorized")
+	}
+	if u.IsAdmin() {
+		return nil
+	}
+	if _, all, err := s.store.SectionHosts(r.Context(), u, section, true); err != nil || !all {
+		return errors.New("this change applies to every host, so it needs write access to the \"" + section + "\" section on every host")
+	}
+	return nil
+}
+
+// callerMaySeeSectionHost reports whether the caller may read section on hostID.
+// known=false means the host is unknown, which only a caller whose grant reaches
+// every host may read — a scoped caller must not learn what exists by probing.
+func (s *Server) callerMaySeeSectionHost(r *http.Request, section string, hostID int64, known bool) bool {
+	claims, ok := auth.ClaimsFrom(r.Context())
+	if !ok {
+		return false
+	}
+	u, err := s.store.UserByID(r.Context(), claims.UserID)
+	if err != nil {
+		return false
+	}
+	if u.IsAdmin() {
+		return true
+	}
+	if !known {
+		_, all, err := s.store.SectionHosts(r.Context(), u, section, false)
+		return err == nil && all
+	}
+	return s.checkAccess(r.Context(), u, section, false, hostID) == nil
+}
