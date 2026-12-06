@@ -32,6 +32,9 @@ All notable changes to Docker Commander are documented here. The format follows
   request using it ends. The ssh-agent connection is closed after each login,
   and SSH diagnostics output can no longer be garbled by stdout and stderr
   arriving at once (#387).
+- **Logs of containers with a TTY** (`tty: true` in compose, `docker run -t`)
+  work: the live view showed `unrecognized stream: 50`, the REST and MCP log
+  fetch returned nothing, and log alert rules never fired for them (#388).
 - Editing a backup job that no longer exists returns 404 instead of
   reporting success (#399).
 - **APT publish no longer fails when context-commander releases at the same

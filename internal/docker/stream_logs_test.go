@@ -102,3 +102,38 @@ func TestDemuxLinesOrdinaryOutputHasNoError(t *testing.T) {
 		t.Errorf("unexpected lines: %+v", lines)
 	}
 }
+
+// #388: a container with a TTY logs a raw stream, not multiplexed frames.
+// Through StdCopy the first timestamp's '2' read as a stream id and the whole
+// log failed with "unrecognized stream: 50" — no live logs, no REST/MCP fetch,
+// no log alert rules for that container.
+func TestDemuxLinesReadsARawTTYStream(t *testing.T) {
+	raw := bytes.NewBufferString("2024-01-01T00:00:00.000000000Z first\n2024-01-01T00:00:01.000000000Z second\n")
+	lines, err := collect(t, raw)
+	if err != nil {
+		t.Fatalf("raw TTY stream: %v", err)
+	}
+	if len(lines) != 2 || lines[0].Message != "first" || lines[1].Message != "second" {
+		t.Fatalf("unexpected lines: %+v", lines)
+	}
+	if lines[0].Stream != "stdout" || lines[0].Timestamp != "2024-01-01T00:00:00.000000000Z" {
+		t.Errorf("a TTY's merged output should read as stdout with its timestamp: %+v", lines[0])
+	}
+}
+
+func TestIsMultiplexed(t *testing.T) {
+	for _, c := range []struct {
+		head string
+		want bool
+	}{
+		{"\x01\x00\x00\x00\x00\x00\x00\x05", true},
+		{"\x02\x00\x00\x00\x00\x00\x01\x00", true},
+		{"2024-01-", false},
+		{"", true},
+		{"hi", false},
+	} {
+		if got := isMultiplexed([]byte(c.head)); got != c.want {
+			t.Errorf("isMultiplexed(%q) = %v, want %v", c.head, got, c.want)
+		}
+	}
+}
