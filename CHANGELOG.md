@@ -127,7 +127,8 @@ All notable changes to Docker Commander are documented here. The format follows
   stable tag, and GitHub marked every new release "Latest", which the update
   check reads, so tagging a patch for an older line would have downgraded
   installs or hidden the newer version. All of them, and the `X.Y` image tags,
-  now follow the newest `vX.Y.Z`, even when releases land close together. A new
+  now follow the newest `vX.Y.Z`, even when releases land close together, and
+  `latest`/`X.Y` only ever point at an image the release has signed. A new
   **Publish** workflow does this after every release (#396).
 
 ## [1.7.4] — 2026-11-16

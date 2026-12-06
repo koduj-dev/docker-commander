@@ -201,7 +201,45 @@ esac
 	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// Every digest starts out signed by the Release workflow; unsign removes one.
+	var signed []string
+	for _, d := range tags {
+		signed = append(signed, d)
+	}
+	if err := os.WriteFile(filepath.Join(reg, ".signed"), []byte(strings.Join(signed, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cosign := `#!/bin/sh
+reg='` + reg + `'
+[ "$1" = "verify" ] || { echo "fake cosign: $*" >&2; exit 1; }
+want='--certificate-identity-regexp ^https://github\.com/koduj-dev/docker-commander/\.github/workflows/release\.yml@refs/tags/v --certificate-oidc-issuer https://token.actions.githubusercontent.com'
+[ "$3 $4 $5 $6" = "$want" ] || { echo "fake cosign: wrong identity: $3 $4 $5 $6" >&2; exit 1; }
+[ -n "$FAKE_COSIGN_FAIL" ] && { echo "Error: getting Rekor public keys: 503" >&2; exit 1; }
+digest=${2##*@}
+grep -qx "$digest" "$reg/.signed" || { echo "Error: no signatures found" >&2; exit 1; }
+`
+	if err := os.WriteFile(filepath.Join(bin, "cosign"), []byte(cosign), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	return reg
+}
+
+// unsign marks a digest as not (yet) signed in a fake registry.
+func unsign(t *testing.T, reg, digest string) {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(reg, ".signed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keep []string
+	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if l != digest {
+			keep = append(keep, l)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(reg, ".signed"), []byte(strings.Join(keep, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // The image-tags step itself, run against a fake gh and registry: latest and
@@ -248,6 +286,14 @@ func TestImageTagsStepMovesAliasesToTheNewest(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(reg, "1.8.0"), []byte("sha256:a180"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	f, err := os.OpenFile(filepath.Join(reg, ".signed"), os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("sha256:a180\n"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
 	cmd = exec.Command("bash", "-c", step)
 	cmd.Dir = ".."
 	cmd.Env = scriptEnv(bin)
@@ -331,6 +377,49 @@ func TestLatestReleaseStep(t *testing.T) {
 		if strings.TrimSpace(string(edited)) != c.wantEdited {
 			t.Errorf("current %s: edited %q, want %q", c.current, edited, c.wantEdited)
 		}
+	}
+}
+
+// An image the Release workflow hasn't signed (yet, or because signing failed)
+// is never promoted; a cosign failure other than "not signed" fails the job.
+func TestImageTagsStepPromotesOnlySignedImages(t *testing.T) {
+	step := runScript(t, block(t, publishWF, "jobs", "image-tags"))
+	bin := fakeGH(t, "v1.7.8\nv1.7.9\n", false)
+	reg := fakeRegistry(t, bin, map[string]string{"1.7.8": "sha256:a178", "1.7.9": "sha256:a179", "latest": "sha256:a178", "1.7": "sha256:a178"})
+	unsign(t, reg, "sha256:a179")
+	cmd := exec.Command("bash", "-c", step)
+	cmd.Dir = ".."
+	cmd.Env = scriptEnv(bin)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("image-tags step: %v\n%s", err, out)
+	}
+	for _, tag := range []string{"latest", "1.7"} {
+		if got, _ := os.ReadFile(filepath.Join(reg, tag)); string(got) != "sha256:a178" {
+			t.Errorf("%s moved to unsigned %s\n%s", tag, got, out)
+		}
+	}
+	if !strings.Contains(string(out), "is not signed") {
+		t.Errorf("an unsigned image must warn:\n%s", out)
+	}
+
+	if out, err := runImageTags(t, "FAKE_COSIGN_FAIL=1"); err == nil {
+		t.Fatalf("image-tags step succeeded although cosign failed:\n%s", out)
+	}
+}
+
+// A release GitHub marks as pre-release is not "the newest release", even with
+// a plain vX.Y.Z tag: the script asks gh to leave pre-releases out.
+func TestNewestReleaseExcludesGitHubPreReleases(t *testing.T) {
+	bin := fakeGH(t, "v1.7.9\n", false)
+	cmd := exec.Command("bash", "newest-release.sh")
+	cmd.Env = scriptEnv(bin)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("newest-release: %v\n%s", err, out)
+	}
+	args, _ := os.ReadFile(filepath.Join(bin, "gh.args"))
+	if !strings.Contains(string(args), "--exclude-pre-releases") {
+		t.Fatalf("gh release list args %q lack --exclude-pre-releases", args)
 	}
 }
 

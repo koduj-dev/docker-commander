@@ -13,8 +13,9 @@
 #     lose the dropped run's version. A job that brings everything to the
 #     newest release makes the last run standing publish the right one.
 #
-# Drafts have no published assets yet and are skipped; pre-release and
-# malformed tags are ignored. Exits 1 when there is no stable release.
+# Drafts have no published assets yet and are skipped. A release marked
+# pre-release on GitHub is skipped whatever its tag looks like, and so are
+# pre-release and malformed tags. Exits 1 when there is no stable release.
 #
 # Needs gh with GH_TOKEN and GITHUB_REPOSITORY.
 set -euo pipefail
@@ -28,7 +29,7 @@ esac
 
 # A separate assignment, not inside a pipeline or $(...) in a test, so a gh
 # failure (rate limit, auth) aborts here instead of reading as "no releases".
-list=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --limit 200 \
+list=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 200 \
   --json tagName -q '.[].tagName')
 stable=$(printf '%s\n' "$list" | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V)
 if [ -z "$stable" ]; then

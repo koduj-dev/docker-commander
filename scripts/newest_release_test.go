@@ -23,7 +23,7 @@ func fakeGH(t *testing.T, releases string, fail bool) string {
 echo "$@" >> '` + filepath.Join(bin, "gh.args") + `'
 [ -n "$FAKE_GH_FAIL" ] && { echo "HTTP 403: API rate limit exceeded" >&2; exit 1; }
 case "$*" in
-  "release list -R koduj-dev/docker-commander --exclude-drafts --limit 200 --json tagName -q .[].tagName")
+  "release list -R koduj-dev/docker-commander --exclude-drafts --exclude-pre-releases --limit 200 --json tagName -q .[].tagName")
     cat '` + rel + `' ;;
   "release view -R koduj-dev/docker-commander --json tagName -q .tagName")
     cat '` + filepath.Join(bin, "latest") + `' ;;
