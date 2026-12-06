@@ -49,10 +49,18 @@ type Role struct {
 }
 
 // Grant is the effective access to one section: whether it's granted at all,
-// whether writes are permitted, and on which hosts.
+// on which hosts it may be read, and on which hosts it may be written.
+//
+// Read reach and write reach are tracked SEPARATELY on purpose. Merging roles
+// into one {Write, AllHosts, Hosts} lost which hosts the write came from:
+// "Operator on staging" + "Viewer everywhere" became write on every host
+// (GHSA-q958-wv77-w8v9). Write reach is always a subset of read reach.
 type Grant struct {
 	Granted bool
-	Write   bool
+	// Write reports whether writes are permitted on at least one host. Which
+	// hosts is WriteAllHosts/WriteHosts — use CanWriteHost, never Write alone,
+	// to authorise a write that targets a host.
+	Write bool
 	// AllHosts is set when at least one grant of this section came from an
 	// unscoped source (an unscoped role, or the account's own section list).
 	// Then Hosts is irrelevant.
@@ -60,6 +68,11 @@ type Grant struct {
 	// Hosts are the additional in-scope host ids when AllHosts is false. The
 	// local daemon (0) is always in scope and is not listed.
 	Hosts map[int64]bool
+	// WriteAllHosts is set when a WRITABLE grant of this section is unscoped.
+	WriteAllHosts bool
+	// WriteHosts are the hosts a writable, host-scoped grant reaches when
+	// WriteAllHosts is false. Like Hosts, the local daemon is not listed.
+	WriteHosts map[int64]bool
 }
 
 // HasHost reports whether the grant reaches hostID. Host 0 (the local daemon) is
@@ -67,6 +80,13 @@ type Grant struct {
 // lock itself out of.
 func (g Grant) HasHost(hostID int64) bool {
 	return hostID == 0 || g.AllHosts || g.Hosts[hostID]
+}
+
+// CanWriteHost reports whether the grant permits writes on hostID. The local
+// daemon (0) is writable whenever writes are permitted anywhere, matching
+// HasHost's treatment of it.
+func (g Grant) CanWriteHost(hostID int64) bool {
+	return g.Write && (hostID == 0 || g.WriteAllHosts || g.WriteHosts[hostID])
 }
 
 // operatorSections are the sections BuiltinOperator grants (writable). The
@@ -142,6 +162,13 @@ func (s *Store) replaceRoleSections(ctx context.Context, roleID int64, sections 
 		return err
 	}
 	defer func() { _ = tx.Rollback() }() // no-op once committed
+	if err := replaceRoleSectionsTx(ctx, tx, roleID, sections); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func replaceRoleSectionsTx(ctx context.Context, tx *sql.Tx, roleID int64, sections []RoleSection) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM role_sections WHERE role_id = ?`, roleID); err != nil {
 		return err
 	}
@@ -158,18 +185,13 @@ func (s *Store) replaceRoleSections(ctx context.Context, roleID int64, sections 
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
-// replaceRoleHosts rewrites a role's host scope. Host 0 is dropped: the local
-// daemon is always in scope, and storing it would make an "only local" scope
-// indistinguishable from the unscoped case that means every host.
-func (s *Store) replaceRoleHosts(ctx context.Context, roleID int64, hostIDs []int64) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
+// replaceRoleHostsTx rewrites a role's host scope inside tx. Host 0 is dropped:
+// the local daemon is always in scope, and storing it would make an "only local"
+// scope indistinguishable from the unscoped case that means every host.
+func replaceRoleHostsTx(ctx context.Context, tx *sql.Tx, roleID int64, hostIDs []int64) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM role_hosts WHERE role_id = ?`, roleID); err != nil {
 		return err
 	}
@@ -184,7 +206,28 @@ func (s *Store) replaceRoleHosts(ctx context.Context, roleID int64, hostIDs []in
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
+}
+
+// roleGrantsBetweenWrites is a test seam: called inside the role transaction
+// after the sections are written and before the hosts are. nil in production.
+var roleGrantsBetweenWrites func() error
+
+// writeRoleGrantsTx replaces a role's sections AND its host scope in one
+// transaction. Two commits used to do this, and between them the role held its
+// new sections under its old scope — new write sections with "every host" when
+// the old scope was empty. A request cancelled after the first commit left that
+// wider access in place for good.
+func writeRoleGrantsTx(ctx context.Context, tx *sql.Tx, roleID int64, sections []RoleSection, hostIDs []int64) error {
+	if err := replaceRoleSectionsTx(ctx, tx, roleID, sections); err != nil {
+		return err
+	}
+	if roleGrantsBetweenWrites != nil {
+		if err := roleGrantsBetweenWrites(); err != nil {
+			return err
+		}
+	}
+	return replaceRoleHostsTx(ctx, tx, roleID, hostIDs)
 }
 
 // roleHosts returns a role's host scope. An empty slice means every host.
@@ -291,12 +334,18 @@ func (s *Store) roleSections(ctx context.Context, roleID int64) ([]RoleSection, 
 }
 
 // CreateRole inserts a user-defined role. A duplicate name yields ErrDuplicate.
+// The row, its sections and its host scope are written in one transaction.
 func (s *Store) CreateRole(ctx context.Context, r *Role) (int64, error) {
 	name := strings.TrimSpace(r.Name)
 	if name == "" {
 		return 0, errors.New("role name is required")
 	}
-	res, err := s.db.ExecContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx,
 		`INSERT INTO roles (name, description, builtin) VALUES (?, ?, 0)`, name, r.Description)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
@@ -308,10 +357,10 @@ func (s *Store) CreateRole(ctx context.Context, r *Role) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if err := s.replaceRoleSections(ctx, id, r.Sections); err != nil {
+	if err := writeRoleGrantsTx(ctx, tx, id, r.Sections, r.HostIDs); err != nil {
 		return 0, err
 	}
-	if err := s.replaceRoleHosts(ctx, id, r.HostIDs); err != nil {
+	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
 	return id, nil
@@ -331,17 +380,24 @@ func (s *Store) UpdateRole(ctx context.Context, id int64, name, description stri
 	if name == "" {
 		return errors.New("role name is required")
 	}
-	if _, err := s.db.ExecContext(ctx,
+	// One transaction for the rename, the sections and the host scope: see
+	// writeRoleGrantsTx for what two commits allowed.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx,
 		`UPDATE roles SET name = ?, description = ? WHERE id = ?`, name, description, id); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return ErrDuplicate
 		}
 		return err
 	}
-	if err := s.replaceRoleSections(ctx, id, sections); err != nil {
+	if err := writeRoleGrantsTx(ctx, tx, id, sections, hostIDs); err != nil {
 		return err
 	}
-	return s.replaceRoleHosts(ctx, id, hostIDs)
+	return tx.Commit()
 }
 
 // DeleteRole removes a user-defined role and any assignments of it. Built-ins are
@@ -513,7 +569,6 @@ func (s *Store) EffectiveGrants(ctx context.Context, u *User) (map[string]Grant,
 		}
 		g := out[section]
 		g.Granted = true
-		g.Write = g.Write || write
 		if len(hosts) == 0 {
 			g.AllHosts = true
 		} else {
@@ -522,6 +577,21 @@ func (s *Store) EffectiveGrants(ctx context.Context, u *User) (map[string]Grant,
 			}
 			for _, h := range hosts {
 				g.Hosts[h] = true
+			}
+		}
+		// Write reach comes only from writable grants, with THEIR scope — never
+		// from another role's read reach.
+		if write {
+			g.Write = true
+			if len(hosts) == 0 {
+				g.WriteAllHosts = true
+			} else {
+				if g.WriteHosts == nil {
+					g.WriteHosts = map[int64]bool{}
+				}
+				for _, h := range hosts {
+					g.WriteHosts[h] = true
+				}
 			}
 		}
 		out[section] = g
@@ -565,6 +635,8 @@ func (s *Store) EffectiveGrants(ctx context.Context, u *User) (map[string]Grant,
 	if u.ReadOnly {
 		for sec, g := range out {
 			g.Write = false
+			g.WriteAllHosts = false
+			g.WriteHosts = nil
 			out[sec] = g
 		}
 	}
@@ -603,6 +675,36 @@ func (s *Store) ReachableHosts(ctx context.Context, u *User) (hosts map[int64]bo
 		for id := range g.Hosts {
 			hosts[id] = true
 		}
+	}
+	return hosts, false, nil
+}
+
+// SectionHosts is the host reach of ONE section's grant — its read reach, or
+// with write=true its write reach. all=true means every host. A section the user
+// doesn't hold yields an empty set.
+//
+// Views that belong to a section (the alert feed, the audit log, acknowledging
+// alerts in bulk) must use this, not ReachableHosts: reach in some other section
+// says nothing about what the caller may see or do in this one.
+func (s *Store) SectionHosts(ctx context.Context, u *User, section string, write bool) (hosts map[int64]bool, all bool, err error) {
+	grants, err := s.EffectiveGrants(ctx, u)
+	if err != nil {
+		return nil, false, err
+	}
+	g := grants[section]
+	hosts = map[int64]bool{}
+	if !g.Granted || (write && !g.Write) {
+		return hosts, false, nil
+	}
+	src, unscoped := g.Hosts, g.AllHosts
+	if write {
+		src, unscoped = g.WriteHosts, g.WriteAllHosts
+	}
+	if unscoped {
+		return nil, true, nil
+	}
+	for id := range src {
+		hosts[id] = true
 	}
 	return hosts, false, nil
 }

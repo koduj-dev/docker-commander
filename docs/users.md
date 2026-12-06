@@ -121,6 +121,30 @@ metrics history is refused even if you know the container id. Per-host views
 (dashboard counts, disk usage, published ports, topology, the events feed) are
 each checked against the host they name.
 
+Each list follows the scope of **its own** section: *projects* decides which
+projects are listed, *alerts* which alerts you see and can acknowledge, *audit*
+which audit entries, and *containers* whose metrics history you can read. Reach
+in another section, such as containers on every host, doesn't widen them. The
+host list (and the host switcher) is the exception: it shows every host you can
+work with in any section.
+
+**Changes that apply to every host need write on every host.** Some records
+name no host, so changing one changes what every host uses. Writing them needs
+the section's write access without a host limit:
+
+- **alert rules** (*alerts*): a rule runs on every host;
+- **log parsing rules** (*logs*): parsing and level detection everywhere;
+- **project templates, service blocks and compose fragments** (*projects*):
+  what every deployer builds projects from;
+- **registries** (*registries*): their credentials are used for pulls and pushes
+  on every host;
+- **adding a host** (*hosts*);
+- a **maintenance window** that covers every host (*alerts*).
+
+Previewing a template and testing a registry login change nothing and stay
+available within a host limit. The built-in *Operator* role has no host limit,
+so it is not affected.
+
 ## Roles from LDAP groups
 
 A group mapping in [Settings → LDAP](settings.md) grants **roles** to members of

@@ -249,8 +249,15 @@ func (s *Server) checkAccess(ctx context.Context, u *store.User, section string,
 	// see on the Hosts page. A role may now be limited to specific hosts, and an
 	// unscoped grant still reaches all of them so nobody's reach changed on
 	// upgrade.
-	if !g.HasHost(s.store.NormalizeHostID(ctx, hostID)) {
+	host := s.store.NormalizeHostID(ctx, hostID)
+	if !g.HasHost(host) {
 		return errors.New("your access to this section does not include that host")
+	}
+	// A write needs a WRITABLE grant that reaches this host. Holding write on
+	// one host and read on another must not add up to write on both
+	// (GHSA-q958-wv77-w8v9).
+	if write && !g.CanWriteHost(host) {
+		return errors.New("your access to this section is read-only on that host")
 	}
 	return nil
 }
@@ -301,6 +308,14 @@ func (s *Server) permissions(next http.Handler) http.Handler {
 		if err := s.checkAccess(r.Context(), u, section, isWriteRequest(r), hostID); err != nil {
 			writeErr(w, http.StatusForbidden, err.Error())
 			return
+		}
+		// A write to a record that names no host changes something every host
+		// uses, so passing the check above via host 0 is not enough.
+		if instanceWideWrite(r) {
+			if err := s.writesOnEveryHost(r.Context(), u, section); err != nil {
+				writeErr(w, http.StatusForbidden, err.Error())
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -428,4 +443,171 @@ func (s *Server) visibleHostIDs(r *http.Request) ([]int64, bool) {
 		ids = append(ids, id)
 	}
 	return ids, false
+}
+
+// sectionHostIDs is visibleHostIDs for ONE section's grant: the hosts the caller
+// may read in section (or, with write=true, write in it). The alert feed, bulk
+// acknowledge and the audit log belong to a section and must be scoped by that
+// section's grant — reach in any other section says nothing about them
+// (GHSA-8p2j-cx9q-w3xj). Same fail-closed behaviour and local-daemon handling as
+// visibleHostIDs.
+func (s *Server) sectionHostIDs(r *http.Request, section string, write bool) ([]int64, bool) {
+	ctx := r.Context()
+	localOnly := func() []int64 {
+		ids := []int64{0}
+		if hosts, err := s.store.ListHosts(ctx); err == nil {
+			for _, h := range hosts {
+				if h.Kind == "local" {
+					ids = append(ids, h.ID)
+				}
+			}
+		}
+		return ids
+	}
+	claims, ok := auth.ClaimsFrom(ctx)
+	if !ok {
+		return localOnly(), false
+	}
+	u, err := s.store.UserByID(ctx, claims.UserID)
+	if err != nil {
+		return localOnly(), false
+	}
+	if u.IsAdmin() {
+		return nil, true
+	}
+	hosts, all, err := s.store.SectionHosts(ctx, u, section, write)
+	if err != nil {
+		return localOnly(), false
+	}
+	if all {
+		return nil, true
+	}
+	ids := localOnly()
+	for id := range hosts {
+		ids = append(ids, id)
+	}
+	return ids, false
+}
+
+// sectionVisibleHosts is visibleHosts for ONE section's read reach: a list that
+// belongs to a section (projects, hosts) shows only what that section's grant
+// reaches. Reach in another section must not widen it. Fails closed to the
+// local daemon, like visibleHosts.
+func (s *Server) sectionVisibleHosts(r *http.Request, section string) func(hostID int64) bool {
+	ids, all := s.sectionHostIDs(r, section, false)
+	if all {
+		return func(int64) bool { return true }
+	}
+	set := map[int64]bool{}
+	for _, id := range ids {
+		set[id] = true
+	}
+	return func(hostID int64) bool {
+		return set[hostID] || s.store.NormalizeHostID(r.Context(), hostID) == 0
+	}
+}
+
+// requireWriteOnEveryHost refuses unless the caller may write section on EVERY
+// host. For changes whose effect isn't confined to one host: an alert rule has
+// no host and is evaluated on all of them, so disabling or deleting one from a
+// grant that writes on staging only would silence production too.
+func (s *Server) requireWriteOnEveryHost(r *http.Request, section string) error {
+	claims, ok := auth.ClaimsFrom(r.Context())
+	if !ok {
+		return errors.New("unauthorized")
+	}
+	u, err := s.store.UserByID(r.Context(), claims.UserID)
+	if err != nil {
+		return errors.New("unauthorized")
+	}
+	return s.writesOnEveryHost(r.Context(), u, section)
+}
+
+// writesOnEveryHost is requireWriteOnEveryHost for an already-loaded user.
+func (s *Server) writesOnEveryHost(ctx context.Context, u *store.User, section string) error {
+	if u.IsAdmin() {
+		return nil
+	}
+	if _, all, err := s.store.SectionHosts(ctx, u, section, true); err != nil || !all {
+		return errors.New("this change applies to every host, so it needs write access to the \"" + section + "\" section on every host")
+	}
+	return nil
+}
+
+// instanceWideWrite reports whether r writes a record that carries no host and
+// therefore affects every host. Such writes need the section's write reach on
+// every host (writesOnEveryHost); a host-scoped writer could otherwise alter
+// what production uses from a grant limited to staging:
+//
+//   - parse-rules (logs): log parsing and level detection on every host;
+//   - project-templates, service-blocks, compose-fragments (projects): what
+//     every deployer builds projects from;
+//   - registries: credentials used for pulls and pushes on every host;
+//   - alert-rules: rules are evaluated on every host (also gated in the
+//     handlers, which tests call directly);
+//   - POST /hosts: adding a host to the instance.
+//
+// Not included, deliberately: records that name their host (projects, hosts/{id},
+// maintenance windows, alerts) are checked against that host; webhooks are
+// admin-only writes; POST /project-templates/preview renders without storing,
+// and POST /registries/{id}/test only tries a login.
+func instanceWideWrite(r *http.Request) bool {
+	if !isWriteRequest(r) {
+		return false
+	}
+	p := strings.TrimPrefix(r.URL.Path, "/api/")
+	seg, rest := p, ""
+	if i := strings.IndexByte(p, '/'); i >= 0 {
+		seg, rest = p[:i], p[i+1:]
+	}
+	switch seg {
+	case "parse-rules", "service-blocks", "compose-fragments", "alert-rules":
+		return true
+	case "project-templates":
+		// Exempt only the exact non-mutating shape: POST /project-templates/preview.
+		return !(r.Method == http.MethodPost && rest == "preview")
+	case "registries":
+		// Exempt only POST /registries/{numeric id}/test (a login attempt). Matching
+		// method and exact shape keeps a future string-id route from slipping in.
+		return !(r.Method == http.MethodPost && isNumericTestPath(rest))
+	case "hosts":
+		return rest == ""
+	}
+	return false
+}
+
+// isNumericTestPath reports whether rest is exactly "<digits>/test".
+func isNumericTestPath(rest string) bool {
+	id, ok := strings.CutSuffix(rest, "/test")
+	if !ok || id == "" {
+		return false
+	}
+	for _, c := range id {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// callerMaySeeSectionHost reports whether the caller may read section on hostID.
+// known=false means the host is unknown, which only a caller whose grant reaches
+// every host may read — a scoped caller must not learn what exists by probing.
+func (s *Server) callerMaySeeSectionHost(r *http.Request, section string, hostID int64, known bool) bool {
+	claims, ok := auth.ClaimsFrom(r.Context())
+	if !ok {
+		return false
+	}
+	u, err := s.store.UserByID(r.Context(), claims.UserID)
+	if err != nil {
+		return false
+	}
+	if u.IsAdmin() {
+		return true
+	}
+	if !known {
+		_, all, err := s.store.SectionHosts(r.Context(), u, section, false)
+		return err == nil && all
+	}
+	return s.checkAccess(r.Context(), u, section, false, hostID) == nil
 }

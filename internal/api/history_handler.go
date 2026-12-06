@@ -64,10 +64,10 @@ func (s *Server) handleMetricsHistory(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, "could not determine the container's host")
 			return
 		}
-		if !known {
-			hostID = -1 // reachable only by a caller with no host restriction
-		}
-		if !s.callerCanReachHost(r, hostID) {
+		// A container's metrics history is container data, shown on the
+		// container's own page: authorise it as a "containers" read on the host
+		// the samples came from, not as reach in any section.
+		if !s.callerMaySeeSectionHost(r, "containers", hostID, known) {
 			writeErr(w, http.StatusForbidden, "your access does not include that container's host")
 			return
 		}

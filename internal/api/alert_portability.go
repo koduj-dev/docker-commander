@@ -109,6 +109,12 @@ func (s *Server) handleExportAlertRules(w http.ResponseWriter, r *http.Request) 
 // rather than failing the whole import. Imported rules are always created anew —
 // the import never overwrites or deletes existing rules.
 func (s *Server) handleImportAlertRules(w http.ResponseWriter, r *http.Request) {
+	// Imported rules apply to every host, like any rule; see the alert rule
+	// handlers.
+	if err := s.requireWriteOnEveryHost(r, "alerts"); err != nil {
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
 	var bundle alertRuleBundle
 	// decodeJSON rejects unknown fields, so a bundle written by a NEWER version
 	// that adds fields will fail here with "invalid bundle" rather than the

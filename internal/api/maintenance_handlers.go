@@ -107,9 +107,13 @@ func validateMaintenanceWindow(b maintenanceWindowBody) error {
 // silence a host outside their own grant, or "alerts" would become a way to
 // go deaf about a host you otherwise cannot see. Empty hostIDs means "every
 // host", which needs unrestricted host access for the same reason.
+//
+// Every caller of this is a write (create, update, end), so it checks the
+// grant's WRITE reach: alerts write on staging plus alerts read everywhere must
+// not let a caller silence production (GHSA-q958-wv77-w8v9).
 func (s *Server) maintenanceWindowHostsAllowed(r *http.Request, hostIDs []int64) bool {
 	g, ok := s.resolveMaintenanceWindowGrant(r)
-	return s.hostsAllowedByGrant(r.Context(), g, ok, hostIDs)
+	return s.hostsAllowedByGrant(r.Context(), g, ok, hostIDs, true)
 }
 
 // maintenanceWindowGrant is the caller's effective "alerts" host-scope,
@@ -150,7 +154,10 @@ func (s *Server) resolveMaintenanceWindowGrant(r *http.Request) (maintenanceWind
 // access — a host-restricted caller holding "alerts" must not be able to
 // silence (or see) a host outside their own grant, or "alerts" would become
 // a way to go deaf about a host they otherwise cannot reach.
-func (s *Server) hostsAllowedByGrant(ctx context.Context, g maintenanceWindowGrant, resolved bool, hostIDs []int64) bool {
+//
+// write selects the grant's write reach (creating, changing or ending a window)
+// instead of its read reach (listing).
+func (s *Server) hostsAllowedByGrant(ctx context.Context, g maintenanceWindowGrant, resolved bool, hostIDs []int64, write bool) bool {
 	if !resolved {
 		return false
 	}
@@ -158,6 +165,9 @@ func (s *Server) hostsAllowedByGrant(ctx context.Context, g maintenanceWindowGra
 		return true
 	}
 	if len(hostIDs) == 0 {
+		if write {
+			return g.grant.Write && g.grant.WriteAllHosts
+		}
 		return g.grant.AllHosts
 	}
 	for _, id := range hostIDs {
@@ -165,7 +175,11 @@ func (s *Server) hostsAllowedByGrant(ctx context.Context, g maintenanceWindowGra
 		// stored window) may instead carry the local host's REAL seeded-row
 		// id, so without normalizing first a host-restricted grant would
 		// wrongly refuse its own local daemon.
-		if !g.grant.HasHost(s.store.NormalizeHostID(ctx, id)) {
+		host := s.store.NormalizeHostID(ctx, id)
+		if write && !g.grant.CanWriteHost(host) {
+			return false
+		}
+		if !g.grant.HasHost(host) {
 			return false
 		}
 	}
@@ -268,7 +282,7 @@ func (s *Server) handleListMaintenanceWindows(w http.ResponseWriter, r *http.Req
 	// and the window's reason to someone who cannot reach it any other way.
 	windows := make([]maintenanceWindowView, 0, len(all))
 	for _, win := range all {
-		if s.hostsAllowedByGrant(r.Context(), g, ok, win.HostIDs) {
+		if s.hostsAllowedByGrant(r.Context(), g, ok, win.HostIDs, false) {
 			windows = append(windows, toMaintenanceWindowView(win))
 		}
 	}
