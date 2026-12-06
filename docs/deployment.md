@@ -671,13 +671,14 @@ owner too, so a `sudo` restore leaves the service account able to write them;
 a replaced symlink lends what it pointed at, a dangling one the data dir's.
 
 While the swap runs, a `RESTORE-IN-PROGRESS` file in the data dir names the
-`pre-restore-…` folder. If the restore is killed half way, that file stays,
+`pre-restore-…` folder. It is written before the first change, also on a first
+restore into an empty data dir. If the restore is killed half way, that file stays,
 and both the server and another restore refuse to run until you decide: to
 undo, move everything from the named folder back into the data dir and delete
 the file; to finish, delete the file and run the restore again with `--force`.
 Each step of the swap is flushed to disk before the next, and the file is
-removed only once the swap is on disk, so after a power cut it still tells the
-truth.
+removed only once the swap (or, after a failure, putting everything back) is on
+disk, so after a power cut it still tells the truth.
 
 The leftover `-wal` of a crashed server matters here: SQLite would otherwise replay
 it over the restored database and silently open the old data. Project folders

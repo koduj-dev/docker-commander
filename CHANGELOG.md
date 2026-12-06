@@ -67,7 +67,8 @@ All notable changes to Docker Commander are documented here. The format follows
   swap is flushed to disk step by step, and restored
   folders keep the mode (setgid/sticky included; a replaced symlink lends its
   target's) and, when run as root, the owner of the ones they replace. A
-  `RESTORE-IN-PROGRESS` marker names the `pre-restore-…` folder during the swap;
+  `RESTORE-IN-PROGRESS` marker names the `pre-restore-…` folder during the swap
+  (written first, also when restoring into an empty data dir);
   if the restore is killed half way, the server refuses to start and says how to
   finish or undo it (#385).
 - **A backup of a running install no longer fails on a file that changes

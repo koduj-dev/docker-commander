@@ -3,6 +3,7 @@ package api
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net/http/httptest"
@@ -88,7 +89,54 @@ func TestRevisionSnapshotRefusesAZipOverTheEntryLimit(t *testing.T) {
 	if err := os.WriteFile(path, elevenEntryZip(t), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := srv.loadRevisionZip(p, 1); !errors.Is(err, docker.ErrArchiveTooManyEntries) {
-		t.Fatalf("want the snapshot refused for its entry count, got %v", err)
+	_, err := srv.loadRevisionZip(p, 1)
+	if !errors.Is(err, docker.ErrArchiveTooManyEntries) || !strings.Contains(err.Error(), "over the limit") {
+		t.Fatalf("want the snapshot refused with a clear reason, got %v", err)
+	}
+}
+
+// A deploy whose project folder is over the zip limits records the revision
+// as not restorable, with the reason, and keeps no snapshot that a later diff
+// or restore would refuse anyway.
+func TestRevisionCaptureOverTheEntryLimitIsNotRestorable(t *testing.T) {
+	lowerZipEntryLimit(t)
+	srv, id := newProjectServer(t)
+	ctx := context.Background()
+	p, err := srv.store.ProjectByID(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 11 {
+		if err := os.WriteFile(filepath.Join(srv.projectRoot(id), fmt.Sprintf("f%d", i)), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv.captureRevision(ctx, p, nil, "out", "test", "tester")
+	revs, err := srv.store.ListRevisions(ctx, id)
+	if err != nil || len(revs) != 1 {
+		t.Fatalf("the deploy must still be recorded: %v %+v", err, revs)
+	}
+	if revs[0].Valid || !strings.Contains(revs[0].ValidationError, "can't be restored") || !strings.Contains(revs[0].ValidationError, "too many entries") {
+		t.Fatalf("want the revision marked not restorable with the reason, got valid=%v %q", revs[0].Valid, revs[0].ValidationError)
+	}
+	if _, err := os.Stat(srv.revisionZipPath(id, revs[0].Revision)); !os.IsNotExist(err) {
+		t.Errorf("no snapshot should be kept for it: %v", err)
+	}
+
+	// Under the limit, the same capture keeps a restorable snapshot.
+	docker.MaxZipEntries = 100
+	srv.captureRevision(ctx, p, nil, "out", "test", "tester")
+	revs, _ = srv.store.ListRevisions(ctx, id)
+	var newest store.ProjectRevision
+	for _, r := range revs {
+		if r.Revision > newest.Revision {
+			newest = r
+		}
+	}
+	if !newest.Valid {
+		t.Fatalf("under the limit the revision must be restorable: %q", newest.ValidationError)
+	}
+	if _, err := srv.loadRevisionZip(p, newest.Revision); err != nil {
+		t.Fatalf("its snapshot must open: %v", err)
 	}
 }

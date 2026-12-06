@@ -79,6 +79,13 @@ func (s *Server) captureRevision(ctx context.Context, p *store.Project, profiles
 		s.failRevisionCapture(ctx, p, rev, "build snapshot: "+err.Error())
 		return
 	}
+	// Reading a revision applies the uploaded-zip limits (loadRevisionZip), so
+	// a snapshot over them could never be diffed or restored. Don't keep one:
+	// the revision stays in the history, marked not restorable, with why.
+	if err := docker.CheckZip(bytes.NewReader(data), int64(len(data))); err != nil {
+		s.failRevisionCapture(ctx, p, rev, "snapshot not kept, so this revision can't be restored: the project folder is over the revision limit ("+err.Error()+")")
+		return
+	}
 	tmp, err := os.CreateTemp(dir, ".revision-*.zip.tmp")
 	if err != nil {
 		s.failRevisionCapture(ctx, p, rev, "create snapshot temp file: "+err.Error())
@@ -202,6 +209,9 @@ func (s *Server) loadRevisionZip(p *store.Project, revision int) (*zip.Reader, e
 	// The snapshot is ours, but its contents are the project's files: size
 	// the directory up like any other zip before zip.NewReader allocates it.
 	if err := docker.CheckZip(bytes.NewReader(data), int64(len(data))); err != nil {
+		if errors.Is(err, docker.ErrArchiveTooManyEntries) {
+			return nil, fmt.Errorf("this revision's file snapshot is over the limit for a zip, so it can't be diffed or restored: %w", err)
+		}
 		return nil, fmt.Errorf("this revision's file snapshot can't be opened: %w", err)
 	}
 	return zip.NewReader(bytes.NewReader(data), int64(len(data)))

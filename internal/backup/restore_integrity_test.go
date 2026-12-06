@@ -377,3 +377,130 @@ func TestRestoreRefusesDatabaseSidecars(t *testing.T) {
 		})
 	}
 }
+
+// A first restore into an empty data dir moves nothing aside, but it still
+// installs the database before the project folders. Dying in between must
+// leave the marker, so the server and another restore refuse the half
+// installation.
+func TestFirstRestoreIntoAnEmptyDirLeavesAMarkerWhenInterrupted(t *testing.T) {
+	src := seedDataDir(t)
+	archive := filepath.Join(t.TempDir(), "b.tar.gz")
+	if _, err := Create(src, archive, fakeDB{"NEW"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	movedIn := 0
+	rename = func(from, to string) error {
+		if strings.Contains(from, ".restore-") {
+			if movedIn++; movedIn == 2 { // one entry is in, the next never arrives
+				panic(crashed{})
+			}
+		}
+		return os.Rename(from, to)
+	}
+	t.Cleanup(func() { rename = os.Rename })
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if _, ok := r.(crashed); !ok {
+					panic(r)
+				}
+			}
+		}()
+		_, _ = RestoreWithReport(archive, dataDir, "", true)
+	}()
+	rename = os.Rename
+
+	err := CheckInterruptedRestore(dataDir)
+	if err == nil || !strings.Contains(err.Error(), "no previous installation") {
+		t.Fatalf("an interrupted first restore must leave the marker: %v", err)
+	}
+	if _, err := RestoreWithReport(archive, dataDir, "", true); err == nil || !strings.Contains(err.Error(), "interrupted") {
+		t.Fatalf("another restore must refuse the half installation: %v", err)
+	}
+}
+
+// A first restore that completes leaves neither the marker nor an empty
+// pre-restore folder behind.
+func TestFirstRestoreIntoAnEmptyDirCleansUp(t *testing.T) {
+	src := seedDataDir(t)
+	archive := filepath.Join(t.TempDir(), "b.tar.gz")
+	if _, err := Create(src, archive, fakeDB{"NEW"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	rep, err := RestoreWithReport(archive, dataDir, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.MovedAside != "" {
+		t.Errorf("nothing was replaced, yet MovedAside = %q", rep.MovedAside)
+	}
+	ents, _ := os.ReadDir(dataDir)
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), "pre-restore-") || e.Name() == RestoreMarker {
+			t.Errorf("a completed first restore left %s behind", e.Name())
+		}
+	}
+}
+
+// A rollback flushes the moves back before the marker goes; otherwise a crash
+// right after could bring back a half-swapped dir with no marker to say so.
+func TestRestoreRollbackFlushesBeforeDroppingTheMarker(t *testing.T) {
+	src := seedDataDir(t)
+	archive := filepath.Join(t.TempDir(), "b.tar.gz")
+	if _, err := Create(src, archive, fakeDB{"NEW"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	mustWrite(t, filepath.Join(dataDir, dbFileName), "LIVE")
+	mustWrite(t, filepath.Join(dataDir, "projects", "a", "compose.yml"), "live")
+
+	markerExists := func() bool {
+		_, err := os.Stat(filepath.Join(dataDir, RestoreMarker))
+		return err == nil
+	}
+	var events []string
+	failed := false
+	syncDir = func(dir string) error {
+		ev := "sync:" + dir
+		if dir == dataDir && markerExists() {
+			ev += "+marker"
+		}
+		events = append(events, ev)
+		return syncDirOS(dir)
+	}
+	rename = func(from, to string) error {
+		if strings.Contains(from, ".restore-") && filepath.Base(from) == "projects" && !failed {
+			failed = true
+			return os.ErrPermission
+		}
+		events = append(events, "rename")
+		return os.Rename(from, to)
+	}
+	t.Cleanup(func() { syncDir = syncDirOS; rename = os.Rename })
+
+	rep, err := RestoreWithReport(archive, dataDir, "", true)
+	if err == nil || !strings.Contains(err.Error(), "nothing was changed") {
+		t.Fatalf("want a full rollback, got %v", err)
+	}
+	if got := read(t, filepath.Join(dataDir, dbFileName)); got != "LIVE" {
+		t.Fatalf("rollback did not put the database back: %q", got)
+	}
+	lastRename := -1
+	for i, e := range events {
+		if e == "rename" {
+			lastRename = i
+		}
+	}
+	after := events[lastRename+1:]
+	if !contains(after, "sync:"+dataDir+"+marker") {
+		t.Errorf("the moves back must be flushed while the marker is still there: %v", after)
+	}
+	if len(after) == 0 || after[len(after)-1] != "sync:"+dataDir {
+		t.Errorf("the marker's removal must be flushed last: %v", after)
+	}
+	if markerExists() || rep.MovedAside != "" {
+		t.Errorf("a full rollback leaves no marker and no pre-restore folder (aside %q)", rep.MovedAside)
+	}
+}
