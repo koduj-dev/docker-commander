@@ -661,11 +661,20 @@ archive leaves the installation as it was. Only then is the old installation
 **moved aside, not deleted**: its database, the database's `-wal`/`-shm` files
 and its `projects/`, `project-templates/` and `project-revisions/` (whether or
 not the archive has them) go into `pre-restore-<time>-…/` in the data dir, and
-the restore names that folder. If any step fails, everything already moved is
-put back and the restore says nothing changed. Restored folders take the mode
-of the ones they replace, and when the restore runs as root, their owner too,
-so a `sudo` restore leaves the service account able to write them. Delete it once the restored installation works. The
-leftover `-wal` of a crashed server matters here: SQLite would otherwise replay
+the restore names that folder — delete it once the restored installation
+works. If any step fails, everything already moved is put back and the restore
+says nothing changed. Restored folders take the mode (setgid and sticky bits
+included) of the ones they replace, and when the restore runs as root, their
+owner too, so a `sudo` restore leaves the service account able to write them;
+a replaced symlink lends what it pointed at, a dangling one the data dir's.
+
+While the swap runs, a `RESTORE-IN-PROGRESS` file in the data dir names the
+`pre-restore-…` folder. If the restore is killed half way, that file stays,
+and both the server and another restore refuse to run until you decide: to
+undo, move everything from the named folder back into the data dir and delete
+the file; to finish, delete the file and run the restore again with `--force`.
+
+The leftover `-wal` of a crashed server matters here: SQLite would otherwise replay
 it over the restored database and silently open the old data. Project folders
 are replaced, not merged, so no file of an old project lands in a restored one.
 

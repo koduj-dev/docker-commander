@@ -538,6 +538,11 @@ func runServer(shutdownCtx context.Context) error {
 		return err
 	}
 	cfg.Version = version // expose the build version to the API/UI
+	// A restore that crashed mid-swap leaves no database (or half of one) in
+	// place: refuse to start, and say how to finish or undo it.
+	if err := backup.CheckInterruptedRestore(cfg.DataDir); err != nil {
+		return err
+	}
 
 	closeLog, err := useLogFile(cfg.LogFile)
 	if err != nil {

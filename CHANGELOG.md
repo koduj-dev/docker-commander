@@ -16,8 +16,11 @@ All notable changes to Docker Commander are documented here. The format follows
   then puts the restored copy in place. Project folders are replaced instead of
   merged, so no file of an old project ends up in a restored one. A corrupt
   archive or a failed step leaves the installation as it was, and restored
-  folders keep the mode and (when run as root) the owner of the ones they
-  replace (#385).
+  folders keep the mode (setgid/sticky included; a replaced symlink lends its
+  target's) and, when run as root, the owner of the ones they replace. A
+  `RESTORE-IN-PROGRESS` marker names the `pre-restore-…` folder during the swap;
+  if the restore is killed half way, the server refuses to start and says how to
+  finish or undo it (#385).
 - **A backup of a running install no longer fails on a file that changes
   size** while it is read (a log a container writes into its project folder).
   Such files are stored as they were when reading began and listed at the end

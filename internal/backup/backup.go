@@ -456,6 +456,9 @@ func swapIn(dataDir, staging string) (*RestoreReport, error) {
 			_ = os.Remove(rep.MovedAside)
 			rep.MovedAside = ""
 		}
+		if ok {
+			_ = os.Remove(filepath.Join(dataDir, RestoreMarker))
+		}
 		return ok
 	}
 	fail := func(err error) (*RestoreReport, error) {
@@ -477,6 +480,13 @@ func swapIn(dataDir, staging string) (*RestoreReport, error) {
 				return nil, fmt.Errorf("backup: cannot create a folder for the replaced installation: %w", err)
 			}
 			rep.MovedAside = aside
+			// From the first move on the data dir is no longer the old
+			// installation; say where it went before touching anything.
+			if err := writeRestoreMarker(dataDir, aside); err != nil {
+				_ = os.Remove(aside)
+				rep.MovedAside = ""
+				return nil, fmt.Errorf("backup: cannot write %s: %w", RestoreMarker, err)
+			}
 		}
 		// Rename moves a symlink itself, never what it points at, and fails on a
 		// mount point — in both cases the old data stays where it is.
@@ -502,7 +512,49 @@ func swapIn(dataDir, staging string) (*RestoreReport, error) {
 		}
 		inheritOwnership(from, filepath.Join(dataDir, e.Name()), from != dataDir)
 	}
+	if err := os.Remove(filepath.Join(dataDir, RestoreMarker)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return rep, fmt.Errorf("backup: restored, but cannot remove %s — delete it before starting the server: %w", RestoreMarker, err)
+	}
 	return rep, nil
+}
+
+// RestoreMarker is written into the data dir while a restore swaps the old
+// installation out and the new one in, and holds the folder the old one was
+// moved to. A crash in between leaves it behind, so the server can refuse to
+// start on a half-swapped data dir instead of opening a missing database.
+const RestoreMarker = "RESTORE-IN-PROGRESS"
+
+// CheckInterruptedRestore reports a restore that never finished in dataDir.
+func CheckInterruptedRestore(dataDir string) error {
+	marker := filepath.Join(dataDir, RestoreMarker)
+	b, err := os.ReadFile(marker)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("backup: cannot read %s: %w", marker, err)
+	}
+	aside := strings.TrimSpace(string(b))
+	return fmt.Errorf("a restore into %s was interrupted and did not finish; the previous installation was moved to %s.\n"+
+		"  To undo it: move everything from %s back into %s (replacing what is there), then delete %s.\n"+
+		"  To finish it: delete %s and run the restore again with --force; the previous installation stays in %s until you delete it",
+		dataDir, aside, aside, dataDir, marker, marker, aside)
+}
+
+func writeRestoreMarker(dataDir, aside string) error {
+	f, err := os.OpenFile(filepath.Join(dataDir, RestoreMarker), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(aside + "\n"); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // rename is os.Rename; a test swaps it to inject a failure mid-swap.
@@ -510,6 +562,9 @@ var rename = os.Rename
 
 // checkTarget refuses to clobber an existing installation without --force.
 func checkTarget(dataDir string, force bool) error {
+	if err := CheckInterruptedRestore(dataDir); err != nil {
+		return err
+	}
 	if force {
 		return os.MkdirAll(dataDir, 0o700)
 	}

@@ -276,3 +276,88 @@ func TestRestoreCorruptArchiveLeavesInstallationAlone(t *testing.T) {
 		}
 	}
 }
+
+// A group-shared projects/ relies on setgid (and may use sticky); a restore
+// must not strip them along with the rest of the mode.
+func TestRestoreKeepsSetgidAndStickyOfTheReplacedFolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX modes")
+	}
+	src := seedDataDir(t)
+	archive := filepath.Join(t.TempDir(), "b.tar.gz")
+	if _, err := Create(src, archive, fakeDB{"NEW"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	mustWrite(t, filepath.Join(dataDir, dbFileName), "OLD")
+	p := filepath.Join(dataDir, "projects")
+	if err := os.MkdirAll(p, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want := os.ModeSetgid | os.ModeSticky | 0o770
+	if err := os.Chmod(p, want); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(p); fi.Mode()&(os.ModeSetgid|os.ModeSticky) != os.ModeSetgid|os.ModeSticky {
+		t.Skip("this filesystem won't set setgid/sticky")
+	}
+	if _, err := RestoreWithReport(archive, dataDir, "", true); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode() & (os.ModePerm | os.ModeSetgid | os.ModeSticky); got != want {
+		t.Errorf("restored projects/ has mode %v, want the replaced folder's %v", got, want)
+	}
+}
+
+// A projects/ that was a symlink to another disk lends the mode of what it
+// pointed at, and a dangling one the data dir's — not the 0700 a restore
+// writes.
+func TestRestoreModeFromAReplacedSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX modes")
+	}
+	src := seedDataDir(t)
+	archive := filepath.Join(t.TempDir(), "b.tar.gz")
+	if _, err := Create(src, archive, fakeDB{"NEW"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		dangling bool
+		want     os.FileMode
+	}{{"to a folder", false, 0o751}, {"dangling", true, 0o711}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			if err := os.Chmod(dataDir, 0o711); err != nil {
+				t.Fatal(err)
+			}
+			mustWrite(t, filepath.Join(dataDir, dbFileName), "OLD")
+			target := filepath.Join(t.TempDir(), "elsewhere")
+			if !tc.dangling {
+				if err := os.Mkdir(target, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(target, 0o751); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(target, filepath.Join(dataDir, "projects")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := RestoreWithReport(archive, dataDir, "", true); err != nil {
+				t.Fatal(err)
+			}
+			fi, err := os.Lstat(filepath.Join(dataDir, "projects"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !fi.IsDir() || fi.Mode().Perm() != tc.want {
+				t.Errorf("restored projects/: %v, want a folder with mode %o", fi.Mode(), tc.want)
+			}
+		})
+	}
+}
