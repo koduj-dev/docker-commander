@@ -14,6 +14,11 @@ All notable changes to Docker Commander are documented here. The format follows
   were missing from APT until someone re-ran the job. The publish now rebuilds
   the archive on top of the other project's commit and retries, so both
   packages end up in one signed index (#374).
+- **Deploys to an SSH host use the host key trusted in Docker Commander.** A
+  host trusted with **Trust this host** worked for the dashboard, but project
+  deploys, builds and scans failed with *Host key verification failed*, because
+  the `docker` CLI checked only `~/.ssh/known_hosts`. They now verify against
+  the trusted key, like the rest of the app (#397).
 
 ## [1.7.4] — 2026-11-16
 
