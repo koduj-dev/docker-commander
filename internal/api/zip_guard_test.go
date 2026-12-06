@@ -43,7 +43,6 @@ func elevenEntryZip(t *testing.T) []byte {
 
 func TestImportProjectRefusesAZipOverTheEntryLimit(t *testing.T) {
 	lowerZipEntryLimit(t)
-	srv := &Server{cfg: config.Config{DataDir: t.TempDir()}}
 	for _, c := range []struct {
 		name string
 		body []byte
@@ -54,11 +53,17 @@ func TestImportProjectRefusesAZipOverTheEntryLimit(t *testing.T) {
 		{"not a zip", []byte("definitely not a zip archive"), 400, "not a valid .zip archive"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			// A real store, fresh per case: without the guard the import goes
+			// on and must fail an assertion here, not panic.
+			srv := newAlertServer(t)
 			r := httptest.NewRequest("POST", "/api/projects/import?name=x", bytes.NewReader(c.body))
 			w := httptest.NewRecorder()
 			srv.handleImportProject(w, r)
 			if w.Code != c.code || !strings.Contains(w.Body.String(), c.msg) {
-				t.Fatalf("status %d %s, want %d with %q", w.Code, w.Body.String(), c.code, c.msg)
+				t.Errorf("status %d %s, want %d with %q", w.Code, w.Body.String(), c.code, c.msg)
+			}
+			if ps, err := srv.store.ListProjects(r.Context()); err != nil || len(ps) != 0 {
+				t.Errorf("a refused import left %d project(s) behind (err %v)", len(ps), err)
 			}
 		})
 	}

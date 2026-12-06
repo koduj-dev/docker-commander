@@ -54,7 +54,23 @@ func parseRecoveryBundle(data []byte, pass string) (*recoveryManifest, *zip.Read
 	if err != nil {
 		return nil, nil, errors.New("not a valid bundle archive")
 	}
-	mf, err := zr.Open("manifest.json")
+	// Looked up in zr.File, not with zr.Open: the fs.FS side of archive/zip
+	// first builds an index with a synthetic entry for every path prefix of
+	// every name, which deep names in an uploaded bundle make expensive.
+	var mfEntry *zip.File
+	for _, f := range zr.File {
+		if f.Name != "manifest.json" {
+			continue
+		}
+		if mfEntry != nil {
+			return nil, nil, errors.New("bundle has more than one manifest")
+		}
+		mfEntry = f
+	}
+	if mfEntry == nil {
+		return nil, nil, errors.New("bundle has no manifest")
+	}
+	mf, err := mfEntry.Open()
 	if err != nil {
 		return nil, nil, errors.New("bundle has no manifest")
 	}
