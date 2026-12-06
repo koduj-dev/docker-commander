@@ -190,6 +190,17 @@ jobs:
           VERSION: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # The tap carries one formula version: a backport (v1.6.x tagged
+          # after v1.7.x) must not downgrade it (#396).
+          rc=0
+          gh release list --limit 200 --json tagName -q '.[].tagName' \
+            | ./scripts/is-newest-release.sh "$VERSION" || rc=$?
+          if [ "$rc" -eq 1 ]; then
+            echo "Skipping the formula bump: ${VERSION} is not the newest release"
+            exit 0
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
           ver="${VERSION#v}"
           gh release download "$VERSION" -p SHA256SUMS -D /tmp
           sha() { awk -v f="dockercmd-$1" '$2==f {print $1}' /tmp/SHA256SUMS; }

@@ -53,11 +53,31 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_INPUT: ${{ inputs.tag }}
+          # For a tag push, the Release run's head_branch is the tag itself.
+          RUN_TAG: ${{ github.event.workflow_run.head_branch }}
         run: |
           set -euo pipefail
-          # The manual input, else the latest release (the one the Release
-          # workflow just published).
-          TAG="${TAG_INPUT:-$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)}"
+          # The manual input, else the tag whose Release run triggered this one
+          # — not "the latest release", which is a different tag when two
+          # releases land close together or for a backport (#396).
+          TAG="${TAG_INPUT:-${RUN_TAG:-}}"
+          if [ -z "$TAG" ]; then
+            TAG="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)"
+          fi
+          # The archive holds one version. An automatic run for a backport
+          # (v1.6.x after v1.7.x) must not try to replace the newer line; a
+          # manual run is the operator's explicit choice and goes ahead.
+          if [ "$GITHUB_EVENT_NAME" = "workflow_run" ]; then
+            rc=0
+            gh release list -R "$GITHUB_REPOSITORY" --limit 200 --json tagName -q '.[].tagName' \
+              | ./scripts/is-newest-release.sh "$TAG" || rc=$?
+            if [ "$rc" -eq 1 ]; then
+              echo "Skipping APT publish: ${TAG} is not the newest release"
+              exit 0
+            elif [ "$rc" -ne 0 ]; then
+              exit "$rc"
+            fi
+          fi
           echo "Publishing the APT repo for ${TAG}"
 
           sudo apt-get update
