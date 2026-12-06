@@ -30,8 +30,10 @@ All notable changes to Docker Commander are documented here. The format follows
   handshake is bounded (#386).
 - **SSH connections no longer leak.** Every time a remote host's client was
   dropped (a slow health check, a host edit, shutdown) its SSH connection stayed
-  open, along with a remote sshd session. It is now closed once the last
-  request using it ends. The ssh-agent connection is closed after each login,
+  open, along with a remote sshd session. It is now closed once nothing has
+  used it for two minutes, so an operation still holding the old client keeps
+  working. A connection dialled while its host was being edited is no longer
+  kept. The ssh-agent connection is closed after each login,
   and SSH diagnostics output can no longer be garbled by stdout and stderr
   arriving at once (#387).
 - **Logs of containers with a TTY** (`tty: true` in compose, `docker run -t`)

@@ -227,6 +227,9 @@ func (m *Manager) probeTarget(ctx context.Context, hostID int64) (probeDialer, s
 	}
 }
 
+// errHostChanged is returned for an SSH dial overtaken by a host change.
+var errHostChanged = errors.New("ssh: the host was changed while connecting — try again")
+
 // sshClientFor returns a cached SSH connection for the host, dialing one on
 // first use. It is separate from the Docker client's own tunnel.
 //
@@ -240,6 +243,7 @@ func (m *Manager) sshClientFor(hostID int64, h *store.Host) (*ssh.Client, error)
 		m.mu.Unlock()
 		return c, nil
 	}
+	gen := m.gen[hostID]
 	m.mu.Unlock()
 
 	c, err := m.dialSSH(h)
@@ -249,6 +253,13 @@ func (m *Manager) sshClientFor(hostID int64, h *store.Host) (*ssh.Client, error)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// The host was edited, re-trusted or deleted while we dialled: this
+	// connection may go to the old address or trust the old key. Drop it
+	// rather than cache it for every later caller.
+	if m.gen[hostID] != gen {
+		_ = c.Close()
+		return nil, errHostChanged
+	}
 	if existing, ok := m.sshConns[hostID]; ok {
 		_ = c.Close()
 		return existing, nil

@@ -32,6 +32,9 @@ type Manager struct {
 	// closers holds what a cached client owns beyond itself — the SSH
 	// connection of an ssh host's tunnel — closed whenever the client is.
 	closers map[int64]io.Closer
+	// gen counts Disconnects per host. A dial started before one (a host edit
+	// or delete) may be aimed at the old address and must not be cached.
+	gen map[int64]uint64
 
 	// diskCache holds the expensive `system df -v` report per host (see DiskReport).
 	diskCache *diskReportCache
@@ -53,6 +56,7 @@ func NewManager(s *store.Store) *Manager {
 		clients:   make(map[int64]*client.Client),
 		sshConns:  make(map[int64]*ssh.Client),
 		closers:   make(map[int64]io.Closer),
+		gen:       make(map[int64]uint64),
 		diskCache: newDiskReportCache(),
 		newClient: buildClient,
 		dialSSH:   dialSSH,
@@ -145,6 +149,7 @@ func (m *Manager) ProbeHostKey(ctx context.Context, hostID int64) (keyLine, fing
 func (m *Manager) Disconnect(hostID int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.gen[hostID]++
 	if c, ok := m.clients[hostID]; ok {
 		closeClient(c, m.closers[hostID])
 		delete(m.clients, hostID)

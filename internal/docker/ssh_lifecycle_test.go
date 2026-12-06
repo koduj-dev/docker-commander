@@ -2,6 +2,8 @@ package docker
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"io"
 	"net"
@@ -130,15 +132,35 @@ func (f *fakeSSH) Dial(_, _ string) (net.Conn, error) {
 
 func (f *fakeSSH) Close() error { f.closed.Add(1); return nil }
 
-// #387: retiring a tunnel closes its SSH connection — at once when idle, and
-// only after the last stream through it ends when one is still running (a log
-// follow must not be cut because the client was evicted).
+// shortGrace shortens the retired-tunnel grace period for one test.
+func shortGrace(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := sshTunnelGrace
+	sshTunnelGrace = d
+	t.Cleanup(func() { sshTunnelGrace = old })
+}
+
+func eventually(t *testing.T, cond func() bool) bool {
+	t.Helper()
+	for range 100 {
+		if cond() {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
+}
+
+// #387: retiring a tunnel closes its SSH connection — after the grace period
+// when idle, and only after the last stream through it ends when one is still
+// running (a log follow must not be cut because the client was evicted).
 func TestSSHTunnelClosesWhenRetiredAndDrained(t *testing.T) {
+	shortGrace(t, 30*time.Millisecond)
 	t.Run("idle", func(t *testing.T) {
 		f := &fakeSSH{}
 		tun := &sshTunnel{c: f}
 		_ = tun.Close()
-		if f.closed.Load() != 1 {
+		if !eventually(t, func() bool { return f.closed.Load() == 1 }) {
 			t.Fatalf("an idle retired tunnel must close its SSH connection, closed=%d", f.closed.Load())
 		}
 		if _, err := tun.dial("unix", "/x"); err == nil {
@@ -153,15 +175,40 @@ func TestSSHTunnelClosesWhenRetiredAndDrained(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = tun.Close()
+		time.Sleep(100 * time.Millisecond) // well past the grace period
 		if f.closed.Load() != 0 {
 			t.Fatal("retiring must not cut a connection still in use")
 		}
 		_ = conn.Close()
 		_ = conn.Close() // a second Close must not release twice
-		if f.closed.Load() != 1 {
-			t.Fatalf("the SSH connection should close with the last stream, closed=%d", f.closed.Load())
+		if !eventually(t, func() bool { return f.closed.Load() == 1 }) {
+			t.Fatalf("the SSH connection should close after the last stream, closed=%d", f.closed.Load())
 		}
 	})
+}
+
+// Code mid-way through a multi-step operation can still hold a client the
+// manager just evicted (a failed Ping, a host edit). Its next call must keep
+// working through the retired tunnel, as it did before tunnels were closed at
+// all, instead of failing with net.ErrClosed.
+func TestRetiredTunnelStaysUsableDuringTheGracePeriod(t *testing.T) {
+	shortGrace(t, 200*time.Millisecond)
+	f := &fakeSSH{}
+	tun := &sshTunnel{c: f}
+	_ = tun.Close() // evicted while idle, between two calls of an operation
+	time.Sleep(50 * time.Millisecond)
+	conn, err := tun.dial("unix", "/x")
+	if err != nil {
+		t.Fatalf("the evicted client's next call failed: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond) // past the original countdown
+	if f.closed.Load() != 0 {
+		t.Fatal("a dial during the grace period must cancel the close")
+	}
+	_ = conn.Close()
+	if !eventually(t, func() bool { return f.closed.Load() == 1 }) {
+		t.Fatal("once idle again the retired tunnel must still close")
+	}
 }
 
 type countingCloser struct{ n atomic.Int32 }
@@ -246,5 +293,115 @@ func TestBoundedWriterIsSafeForConcurrentWrites(t *testing.T) {
 	wg.Wait()
 	if got := len(w.String()); got != 20000 {
 		t.Errorf("lost writes: kept %d bytes, want 20000", got)
+	}
+}
+
+// testSSHServer runs a minimal in-process SSH server (no auth) and returns its
+// address. It answers every global request with false and refuses channels.
+func testSSHServer(t *testing.T) string {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &ssh.ServerConfig{NoClientAuth: true}
+	cfg.AddHostKey(signer)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				_, chans, reqs, err := ssh.NewServerConn(c, cfg)
+				if err != nil {
+					c.Close()
+					return
+				}
+				go ssh.DiscardRequests(reqs)
+				for ch := range chans {
+					_ = ch.Reject(ssh.Prohibited, "test server")
+				}
+			}()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func dialTestSSH(t *testing.T, addr string) (*ssh.Client, error) {
+	t.Helper()
+	return sshDialHandshake(addr, &ssh.ClientConfig{User: "u", HostKeyCallback: ssh.InsecureIgnoreHostKey(), Timeout: 5 * time.Second})
+}
+
+// The handshake deadline must be lifted once the handshake is done: the SSH
+// connection is long-lived, and a deadline left on it killed every stream
+// sshHandshakeTimeout after the dial.
+func TestSSHConnectionOutlivesTheHandshakeDeadline(t *testing.T) {
+	old := sshHandshakeTimeout
+	sshHandshakeTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { sshHandshakeTimeout = old })
+	c, err := dialTestSSH(t, testSSHServer(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	time.Sleep(400 * time.Millisecond)
+	if _, _, err := c.SendRequest("ping@test", true, nil); err != nil {
+		t.Fatalf("the SSH connection died after the handshake deadline: %v", err)
+	}
+}
+
+// A host edit (Disconnect) while the prober's dial is in flight must not let a
+// connection to the OLD address end up cached for every later caller.
+func TestSSHDialOvertakenByAHostChangeIsNotCached(t *testing.T) {
+	addr := testSSHServer(t)
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	id, err := st.CreateHost(t.Context(), &store.Host{Name: "h", Kind: "ssh", Address: "u@" + addr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(st)
+	t.Cleanup(m.Close)
+	dialing, release := make(chan struct{}), make(chan struct{})
+	var dialed *ssh.Client
+	m.dialSSH = func(*store.Host) (*ssh.Client, error) {
+		close(dialing)
+		<-release
+		c, err := dialTestSSH(t, addr)
+		dialed = c
+		return c, err
+	}
+	h, _ := st.HostByID(t.Context(), id)
+	done := make(chan error, 1)
+	go func() { _, err := m.sshClientFor(id, h); done <- err }()
+	<-dialing
+	m.Disconnect(id) // the host is edited meanwhile
+	close(release)
+	if err := <-done; err == nil {
+		t.Error("a dial overtaken by a host change should not be returned")
+	}
+	m.mu.Lock()
+	_, cached := m.sshConns[id]
+	m.mu.Unlock()
+	if cached {
+		t.Fatal("a connection dialled for the old host settings was cached")
+	}
+	if dialed != nil {
+		if _, _, err := dialed.SendRequest("ping@test", true, nil); err == nil {
+			t.Error("the discarded connection should be closed")
+		}
 	}
 }

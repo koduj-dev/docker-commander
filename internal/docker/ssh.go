@@ -107,19 +107,38 @@ type sshConnCloser interface {
 
 // sshTunnel counts the connections opened through an SSH client so that
 // retiring it (Close) closes the SSH connection only once nothing uses it.
+//
+// "Nothing uses it" includes a grace period. Retiring happens when the manager
+// evicts the client (a failed Ping, a host edit), but code mid-way through a
+// multi-step operation may still hold the old *client.Client and make its next
+// call a moment later. Before tunnels were closed at all, that call simply
+// redialled through the still-open SSH connection; closing at the instant the
+// last stream ended would turn it into a net.ErrClosed. So the SSH connection
+// is closed only after it has been idle for sshTunnelGrace since retirement —
+// any dial in between cancels the countdown. Simpler and sturdier than
+// tracking the *client.Client's own lifetime (finalizers), and still bounded.
 type sshTunnel struct {
 	c       sshConnCloser
 	mu      sync.Mutex
 	open    int
 	retired bool
 	closed  bool
+	timer   *time.Timer
 }
+
+// sshTunnelGrace is how long a retired, idle tunnel stays open. A var so tests
+// can shorten it.
+var sshTunnelGrace = 2 * time.Minute
 
 func (t *sshTunnel) dial(network, addr string) (net.Conn, error) {
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
 		return nil, net.ErrClosed
+	}
+	if t.timer != nil {
+		t.timer.Stop() // in use again; closeIfIdle also re-checks open
+		t.timer = nil
 	}
 	t.open++
 	t.mu.Unlock()
@@ -134,30 +153,36 @@ func (t *sshTunnel) dial(network, addr string) (net.Conn, error) {
 func (t *sshTunnel) release() {
 	t.mu.Lock()
 	t.open--
-	closeNow := t.retired && t.open == 0 && !t.closed
-	if closeNow {
-		t.closed = true
-	}
+	t.scheduleCloseLocked()
 	t.mu.Unlock()
-	if closeNow {
-		_ = t.c.Close()
-	}
 }
 
-// Close retires the tunnel: the SSH connection is closed now if idle, or when
-// its last connection closes.
+// Close retires the tunnel: the SSH connection is closed once it has been idle
+// for sshTunnelGrace.
 func (t *sshTunnel) Close() error {
 	t.mu.Lock()
 	t.retired = true
-	closeNow := t.open == 0 && !t.closed
-	if closeNow {
-		t.closed = true
-	}
+	t.scheduleCloseLocked()
 	t.mu.Unlock()
-	if closeNow {
-		return t.c.Close()
-	}
 	return nil
+}
+
+func (t *sshTunnel) scheduleCloseLocked() {
+	if t.retired && t.open == 0 && !t.closed && t.timer == nil {
+		t.timer = time.AfterFunc(sshTunnelGrace, t.closeIfIdle)
+	}
+}
+
+func (t *sshTunnel) closeIfIdle() {
+	t.mu.Lock()
+	if t.closed || t.open > 0 {
+		t.mu.Unlock()
+		return
+	}
+	t.closed = true
+	t.timer = nil
+	t.mu.Unlock()
+	_ = t.c.Close()
 }
 
 type tunnelConn struct {
