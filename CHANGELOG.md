@@ -41,6 +41,11 @@ All notable changes to Docker Commander are documented here. The format follows
   then fired again on the next poll, and a `<` rule fired outright. A missed
   sample now counts as no reading. A log rule that was switched off and on
   quickly could also end up with two followers and alert twice per match (#389).
+- **Extracting a `.zip` no longer holds it in memory.** The upload was read
+  into RAM (up to 512 MiB, about twice that at peak), so a few concurrent
+  extracts could take the server down, and a zip over 512 MiB was cut off and
+  reported as "not a valid .zip archive" although the documented limit is
+  4 GiB. It is now spooled to a temporary file, like other uploads (#390).
 - Editing a backup job that no longer exists returns 404 instead of
   reporting success (#399).
 - **APT publish no longer fails when context-commander releases at the same

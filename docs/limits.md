@@ -25,7 +25,7 @@ in advance, and whether the number can be changed.
 | Ordinary request body | **1 MiB** | Everything except the streaming routes below. |
 | Seed volumes saved before a remote restore | **2 GiB** in all | Kept on the Docker Commander machine until the restore ends. Over it, the restore is refused before anything changes. |
 | File upload into a container or volume, or an image build context | **2 GiB** | Written to a temporary file that is unlinked at once, so it costs no memory. |
-| Archive uploaded for **Extract** | **4 GiB** compressed | |
+| Archive uploaded for **Extract** | **4 GiB** compressed | A `.zip` is written to a temporary file first (it is read from the end), unlinked at once; `.tar` and `.tar.gz` stream straight through. |
 | Uploaded archive, after decompression | **512 MiB** | Protects against a zip or gzip bomb. |
 | Idle time during a streaming upload | **2 minutes** | Counts silence, not total time. A slow large upload is fine; a stalled one is dropped. |
 | Any request's body, start to finish | **60 seconds** | Streaming routes use the idle limit above instead. |
