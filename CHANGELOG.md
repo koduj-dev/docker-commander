@@ -14,6 +14,12 @@ All notable changes to Docker Commander are documented here. The format follows
   were missing from APT until someone re-ran the job. The publish now rebuilds
   the archive on top of the other project's commit and retries, so both
   packages end up in one signed index (#374).
+- **A backport release no longer replaces the newest version in APT and
+  Homebrew.** The APT publish used whatever release was marked latest instead of
+  the tag that triggered it, and the Homebrew formula was rewritten for every
+  tag, so tagging a patch for an older line would have downgraded `brew`
+  installs. Both now publish only the newest `vX.Y.Z`; a manual APT run for a
+  specific tag still goes ahead (#396).
 
 ## [1.7.4] — 2026-11-16
 
