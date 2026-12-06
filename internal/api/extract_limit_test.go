@@ -1,9 +1,15 @@
 package api
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/rand"
+	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -47,5 +53,65 @@ func TestExtractOverTheArchiveLimitIs413(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "larger than the 1 KiB limit") {
 		t.Errorf("the error should name the limit: %s", w.Body.String())
+	}
+}
+
+// The tar and tar.gz branches stream the body straight into the daemon's copy,
+// so the request body limit trips inside that call: it must still be a 413,
+// not a dial/copy error inside a 200. A fake daemon that reads the whole body
+// stands in for Docker.
+func TestExtractTarOverTheArchiveLimitIs413(t *testing.T) {
+	old := docker.MaxArchiveUploadBytes
+	docker.MaxArchiveUploadBytes = 1 << 10
+	t.Cleanup(func() { docker.MaxArchiveUploadBytes = old })
+
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Api-Version", "1.47")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("{}"))
+	}))
+	t.Cleanup(daemon.Close)
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	hostID, err := st.CreateHost(context.Background(), &store.Host{Name: "fake", Kind: "tcp", Address: "tcp://" + daemon.Listener.Addr().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := docker.NewManager(st)
+	t.Cleanup(mgr.Close)
+	srv := &Server{cfg: config.Config{DataDir: t.TempDir()}, store: st, docker: mgr}
+
+	noise := make([]byte, 8<<10) // incompressible, so the gzip is over the limit too
+	if _, err := rand.Read(noise); err != nil {
+		t.Fatal(err)
+	}
+	var tb bytes.Buffer
+	tw := tar.NewWriter(&tb)
+	_ = tw.WriteHeader(&tar.Header{Name: "big.bin", Mode: 0o644, Size: int64(len(noise))})
+	_, _ = tw.Write(noise)
+	_ = tw.Close()
+	var gzb bytes.Buffer
+	gw := gzip.NewWriter(&gzb)
+	_, _ = gw.Write(tb.Bytes())
+	_ = gw.Close()
+
+	for name, body := range map[string][]byte{"a.tar": tb.Bytes(), "a.tgz": gzb.Bytes(), "a.tar.gz": gzb.Bytes()} {
+		t.Run(name, func(t *testing.T) {
+			r := httptest.NewRequest("POST", fmt.Sprintf("/api/containers/abc/files/extract?host=%d&path=/tmp&name=%s", hostID, name), bytes.NewReader(body))
+			r = withURLParam(r, "id", "abc")
+			w := httptest.NewRecorder()
+			srv.handleExtractFile(w, r)
+			if w.Code != 413 {
+				t.Fatalf("status = %d, want 413: %s", w.Code, w.Body.String())
+			}
+			if !strings.Contains(w.Body.String(), "larger than the 1 KiB limit") {
+				t.Errorf("the error should name the limit: %s", w.Body.String())
+			}
+		})
 	}
 }

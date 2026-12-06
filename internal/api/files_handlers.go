@@ -190,7 +190,9 @@ func normPath(p string) string {
 
 // extractTooLarge answers an Extract upload over the archive limit with a 413
 // that names the limit. Over HTTP the request body limit (the same
-// docker.MaxArchiveUploadBytes) is what trips, for every format: before, that
+// docker.MaxArchiveUploadBytes) is what trips, for every format (zip, tar and
+// tar.gz are covered on the container route in extract_limit_test.go; the
+// volume route wraps its body the same way): before, that
 // surfaced as "http: request body too large" inside a 200, and the zip
 // spool's own clearer error could never be reached (#390). The spool's check
 // still guards callers that don't bound the body.
