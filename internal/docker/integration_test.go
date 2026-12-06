@@ -22,9 +22,8 @@ import (
 // runs against THAT daemon instead of the local one. That is how the version
 // matrix works: the workflow points it at a pinned docker:NN-dind and this whole
 // file — the app's real Docker surface — becomes the compatibility test for that
-// Engine release. No test needed changing, because host id 0 resolves through
-// Manager.defaultHostID, which falls back to the first host when there is no
-// kind='local' row.
+// Engine release. No test needed changing: the pinned daemon is registered as
+// the local row (with its address), and host id 0 resolves to that row.
 func newManager(t *testing.T) (*Manager, context.Context) {
 	t.Helper()
 	if testing.Short() {
@@ -37,8 +36,15 @@ func newManager(t *testing.T) (*Manager, context.Context) {
 	t.Cleanup(func() { st.Close() })
 	ctx := context.Background()
 	if addr := os.Getenv("DC_COMPAT_DOCKER"); addr != "" {
+		// The suite addresses the daemon as host 0, which means "the local
+		// row" and never falls back to another host (GHSA-9cp3-6qrv-wpvq). So
+		// the pinned daemon IS the local row here: a local host honours an
+		// explicit address (buildClient → client.WithHost).
+		if hostKindFor(addr) == "ssh" {
+			t.Fatal("DC_COMPAT_DOCKER: ssh:// is not supported; host 0 is the local row, use tcp:// or unix://")
+		}
 		if _, err := st.CreateHost(ctx, &store.Host{
-			Name: "compat", Kind: hostKindFor(addr), Address: addr,
+			Name: "compat", Kind: "local", Address: addr,
 		}); err != nil {
 			t.Fatal(err)
 		}

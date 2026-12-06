@@ -4,7 +4,9 @@
 
 The Docker daemons Docker Commander talks to. The **local** host exists out of
 the box; add remote ones over SSH or TCP and switch between them in the
-sidebar. Every view and stream binds to the selected host, while the alert
+sidebar. If you delete the local host, requests that don't name a host fail
+until Docker Commander is restarted, which recreates it; they never fall back
+to another host. To stop using the local daemon, disable it instead. Every view and stream binds to the selected host, while the alert
 engine watches all of them.
 
 ![Hosts](images/hosts.png)

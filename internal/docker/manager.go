@@ -96,7 +96,19 @@ func (m *Manager) Client(ctx context.Context, hostID int64) (*client.Client, err
 	return c, nil
 }
 
-// defaultHostID returns the local host's ID, falling back to the first host.
+// ErrNoLocalHost is returned for host 0 when the store has no local host row
+// (an admin deleted it; it is recreated on the next start).
+var ErrNoLocalHost = errors.New("no local Docker host is configured (it was removed; restart Docker Commander to recreate it, or pick a host)")
+
+// defaultHostID returns the local host's ID — host 0 means the local daemon and
+// nothing else.
+//
+// It used to fall back to the first host row when no local row existed. But
+// host 0 is in every scope: RBAC (Grant.HasHost) and MCP token narrowing both
+// treat it as "local, always allowed". So after an admin deleted the local row,
+// any caller scoped to one host could reach whichever remote host happened to be
+// first just by omitting the host (GHSA-9cp3-6qrv-wpvq). Failing is the only
+// answer that keeps "0 is local" true for every check that relies on it.
 func (m *Manager) defaultHostID(ctx context.Context) (int64, error) {
 	hosts, err := m.store.ListHosts(ctx)
 	if err != nil {
@@ -107,10 +119,7 @@ func (m *Manager) defaultHostID(ctx context.Context) (int64, error) {
 			return h.ID, nil
 		}
 	}
-	if len(hosts) > 0 {
-		return hosts[0].ID, nil
-	}
-	return 0, store.ErrNotFound
+	return 0, ErrNoLocalHost
 }
 
 // ProbeHostKey connects to an SSH host and returns its presented public key

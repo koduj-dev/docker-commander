@@ -1,0 +1,190 @@
+package api
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/koduj-dev/docker-commander/internal/store"
+)
+
+// Record ids named in a request BODY escape the {id} sweep in
+// record_scope_coverage_test.go: that one walks the router, and the router only
+// knows path parameters. "Save as template" proved the gap — it took
+// `fromProjectId` from the body, checked only that the project existed, and
+// copied a production project's compose file and .env into a template the
+// caller could then read (GHSA-2g43-4qpg-xf53).
+//
+// Two guards below. The first drives the route that leaked. The second is the
+// class sweep: it parses this package's request structs and fails on any
+// json field that names a record id without a decision here, so the next body
+// id cannot be added without someone saying how its host is checked.
+
+// bodyRecordDecision: json field name → why it is host-scoped (or why it needs
+// no scope). Exercised ones point at the test that drives them.
+var bodyRecordDecision = map[string]string{
+	"fromProjectId": "resolved via loadProjectByID; driven by TestPentestSaveAsTemplate_* below",
+	"projectId":     "backup jobs only: an admin-only prefix, and admins bypass host scope",
+	"hostId":        "the host itself: authorized by requireHostAccess/requireSectionOnHost in each handler",
+	"webhookId":     "a webhook is instance-wide; it names no host",
+	"ruleId":        "an alert rule is instance-wide; it names no host",
+	"userId":        "MCP admin (admin-only prefix); users carry no host",
+	"clientId":      "OAuth client ids: own tokens or admin-only; a client names no host",
+	"authorId":      "response-only field of a maintenance window; never read from a request",
+}
+
+var recordIDField = regexp.MustCompile(`^[a-z][A-Za-z]*(Id|ID)$`)
+
+func TestEveryBodyRecordIDHasAScopeDecision(t *testing.T) {
+	fset := token.NewFileSet()
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]bool{}
+	parsed := 0
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file, err := parser.ParseFile(fset, f, src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed++
+		ast.Inspect(file, func(n ast.Node) bool {
+			st, ok := n.(*ast.StructType)
+			if !ok {
+				return true
+			}
+			for _, fld := range st.Fields.List {
+				if fld.Tag == nil {
+					continue
+				}
+				tag, _ := strconv.Unquote(fld.Tag.Value)
+				name := strings.Split(reflect.StructTag(tag).Get("json"), ",")[0]
+				if recordIDField.MatchString(name) {
+					found[name] = true
+				}
+			}
+			return true
+		})
+	}
+	// Guards the guard: a parse that yields nothing would pass vacuously.
+	if parsed < 20 || !found["fromProjectId"] {
+		t.Fatalf("parsed %d files, found %v — the scan is no longer seeing the handlers", parsed, found)
+	}
+	var undecided []string
+	for name := range found {
+		if _, ok := bodyRecordDecision[name]; !ok {
+			undecided = append(undecided, name)
+		}
+	}
+	sort.Strings(undecided)
+	if len(undecided) > 0 {
+		t.Errorf(`SECURITY: request field(s) %v name a record id with no host-scope decision.
+
+A record named in a body is authorized by the middleware against host 0, which
+every grant satisfies. Resolve it through the record's own host (loadProjectByID
+for projects) and drive it in a pentest, or add it to bodyRecordDecision with the
+reason it carries no host.`, undecided)
+	}
+}
+
+// PENTEST: "Save as template" from a project on a host the caller can't reach
+// must look exactly like a missing project, and must copy nothing.
+func TestPentestSaveAsTemplate_OutOfScopeProjectIsRefused(t *testing.T) {
+	srv, ids, authenticate := recordRouteFixture(t)
+	srv.cfg.DataDir = t.TempDir()
+	prodID := ids["/api/projects/{id}"] // targets host 8; the caller holds host 7
+	root := srv.projectRoot(prodID)
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".env"), []byte("DB_PASSWORD=prod-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	body := `{"name":"stolen","fromProjectId":` + strconv.FormatInt(prodID, 10) + `}`
+	req := httptest.NewRequest("POST", "/api/project-templates", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	authenticate(req)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	// 404 like a missing id, so the id space doesn't map what runs elsewhere.
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("SECURITY: save-as-template from an out-of-scope project → %d, want 404\nbody: %s",
+			rec.Code, strings.TrimSpace(rec.Body.String()))
+	}
+	tpls, err := srv.store.ListProjectTemplates(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tpls) != 0 {
+		t.Fatalf("SECURITY: a template was created from an out-of-scope project: %+v", tpls)
+	}
+}
+
+// The same route must keep working for a project the caller can reach — a guard
+// that refuses everything would pass the pentest above.
+func TestSaveAsTemplate_InScopeProjectStillWorks(t *testing.T) {
+	srv, _, authenticate := recordRouteFixture(t)
+	srv.cfg.DataDir = t.TempDir()
+	id, err := srv.store.CreateProject(t.Context(), &store.Project{Name: "staging-api", Slug: "staging-api", HostID: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := srv.projectRoot(id)
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "compose.yml"), []byte("services: {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	body := `{"name":"mine","fromProjectId":` + strconv.FormatInt(id, 10) + `}`
+	req := httptest.NewRequest("POST", "/api/project-templates", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	authenticate(req)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("save-as-template from the caller's own project → %d: %s", rec.Code, strings.TrimSpace(rec.Body.String()))
+	}
+}
+
+// The MCP side marks "a host we can't name" (a metrics series recorded without
+// one) with math.MaxInt64 and relies on the REAL checkAccess to admit only an
+// unscoped grant for it (GHSA-m23g-5jx3-jj3g). The MCP test uses a stand-in
+// gate; this pins the property against the real one.
+func TestCheckAccess_UnnamedHostNeedsAnUnscopedGrant(t *testing.T) {
+	const unknownHost = math.MaxInt64
+	srv, st, scoped := scopedFixture(t, "dashboard", 7)
+	if err := srv.checkAccess(t.Context(), scoped, "dashboard", false, unknownHost); err == nil {
+		t.Error("SECURITY: a host-scoped grant reached a host that has no row")
+	}
+	uid, err := st.CreateUser(t.Context(), &store.User{Username: "wide", Role: "user", Sections: []string{"dashboard"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wide, _ := st.UserByID(t.Context(), uid)
+	if err := srv.checkAccess(t.Context(), wide, "dashboard", false, unknownHost); err != nil {
+		t.Errorf("an unscoped grant must reach it: %v", err)
+	}
+}

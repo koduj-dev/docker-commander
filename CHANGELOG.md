@@ -6,6 +6,27 @@ All notable changes to Docker Commander are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- **"Save as template" respects host scope.** Copying a project into a template
+  now needs read access to the project's host, like every other way of reading
+  its files (GHSA-2g43-4qpg-xf53).
+- **"Allow host paths" no longer travels with a moved project.** Moving a
+  project to another host with the setting kept on needs write access to Hosts,
+  the same as turning it on (GHSA-j64h-39pj-r6jx).
+- **MCP `list_hosts` lists only hosts the caller may see**, and a metrics series
+  with no recorded host is readable only by a caller without host restrictions
+  (GHSA-m23g-5jx3-jj3g).
+- **Host 0 is the local host and nothing else.** Requests that don't name a host
+  no longer fall back to another host when the local host was deleted
+  (GHSA-9cp3-6qrv-wpvq).
+- **Revoked sessions end everywhere.** The MCP sign-in (OAuth consent) page and
+  open live connections now check that the session is still valid, so signing
+  out, revoking a session or changing the password applies there too
+  (GHSA-vxg7-3xw7-pw53).
+- **Browsing a volume never creates it.** The file browser refuses a volume that
+  doesn't exist (GHSA-7jmp-rrpg-9372).
+
 ### Fixed
 
 - **APT publish no longer fails when context-commander releases at the same
