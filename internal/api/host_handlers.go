@@ -196,7 +196,9 @@ func (s *Server) handleUpdateHost(w http.ResponseWriter, r *http.Request) {
 		}
 		s.auditOn(r, id, action, chi.URLParam(r, "id"), "")
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	// The remaining quarantine reason (empty when none) and whether this edit
+	// lifted it, so an edit that did not lift is visible to the caller.
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "quarantine": res.Quarantine, "lifted": res.Lifted})
 }
 
 // connectionAuditDetail says what a connection edit changed: the old and new

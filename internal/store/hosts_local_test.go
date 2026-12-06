@@ -539,3 +539,68 @@ func TestMigrateStrayLocalHosts_ListsHost0MaintenanceWindows(t *testing.T) {
 		t.Errorf("windows to review = %q; want exactly one starting %q", windows, want)
 	}
 }
+
+// The migration converts a stray live only when its address, scheme
+// lowercased, passes the check a new tcp host does (ValidateTCPAddress). A
+// user and password in it must not survive into a live host: it is
+// quarantined bad-address for an admin to enter the address again. With env
+// TLS every stray that isn't a valid unix socket gets no-tls instead.
+func TestMigrateStrayLocalHosts_ValidatesLikeANewHost(t *testing.T) {
+	type want struct {
+		live bool   // converted enabled, not quarantined
+		addr string // stored address when live
+		code string // quarantine code otherwise
+	}
+	cases := []struct {
+		addr          string
+		plain, envTLS want
+	}{
+		{"tcp://u:p@10.0.0.5:2376", want{code: QuarantineBadAddress}, want{code: QuarantineNoTLS}},
+		{"TCP://u@10.0.0.5:2376", want{code: QuarantineBadAddress}, want{code: QuarantineNoTLS}},
+		{"tcp://10.0.0.5:2376/proxy", want{live: true, addr: "tcp://10.0.0.5:2376/proxy"}, want{code: QuarantineNoTLS}},
+		{"Tcp://10.0.0.5:2376/proxy", want{live: true, addr: "tcp://10.0.0.5:2376/proxy"}, want{code: QuarantineNoTLS}},
+		{"tcp://10.0.0.5:2376?x=1", want{code: QuarantineBadAddress}, want{code: QuarantineNoTLS}},
+		{"unix:/x.sock", want{code: QuarantineBadAddress}, want{code: QuarantineNoTLS}},
+		{"unix://u@/x.sock", want{code: QuarantineBadAddress}, want{code: QuarantineNoTLS}},
+		{"unix:///run/user/1000/docker.sock", want{live: true, addr: "unix:///run/user/1000/docker.sock"}, want{live: true, addr: "unix:///run/user/1000/docker.sock"}},
+	}
+	for _, envTLS := range []bool{false, true} {
+		s, ctx := newStore(t)
+		if err := s.EnsureLocalHost(ctx); err != nil {
+			t.Fatal(err)
+		}
+		ids := map[string]int64{}
+		for i, c := range cases {
+			res, err := s.db.ExecContext(ctx, `INSERT INTO hosts (name, kind, address, created_at) VALUES (?, 'local', ?, '2026-01-01T00:00:00Z')`, fmt.Sprintf("s%d", i), c.addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids[c.addr], _ = res.LastInsertId()
+		}
+		if _, err := s.MigrateStrayLocalHosts(ctx, envTLS); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range cases {
+			w := c.plain
+			if envTLS {
+				w = c.envTLS
+			}
+			h, err := s.HostByID(ctx, ids[c.addr])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h.Kind != "tcp" {
+				t.Errorf("envTLS=%v %q: kind %q, want tcp", envTLS, c.addr, h.Kind)
+			}
+			if w.live {
+				if h.Disabled || h.Quarantine != "" || h.Address != w.addr {
+					t.Errorf("envTLS=%v %q = disabled %v quarantine %q address %q; want live %q", envTLS, c.addr, h.Disabled, h.Quarantine, h.Address, w.addr)
+				}
+				continue
+			}
+			if !h.Disabled || h.Quarantine == "" || h.QuarantineCode != w.code {
+				t.Errorf("SECURITY: envTLS=%v %q = disabled %v code %q; want disabled, quarantined %q", envTLS, c.addr, h.Disabled, h.QuarantineCode, w.code)
+			}
+		}
+	}
+}

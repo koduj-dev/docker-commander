@@ -223,6 +223,9 @@ type HostUpdate struct {
 type HostUpdateResult struct {
 	Old, New HostConnection
 	Lifted   bool
+	// Quarantine is the reason the host is still quarantined after the
+	// update, empty when it isn't (or the update lifted it).
+	Quarantine string
 }
 
 // ErrInvalidConnection refuses connection settings a tcp host can't use. The
@@ -385,6 +388,7 @@ func (s *Store) UpdateHost(ctx context.Context, id int64, upd HostUpdate) (HostU
 		return res, err
 	}
 	s.decryptHostKey(&cur)
+	res.Quarantine = cur.Quarantine
 	if p := upd.Connection; p != nil {
 		if cur.Kind != "tcp" {
 			return res, ErrNotTCPHost
@@ -408,6 +412,7 @@ func (s *Store) UpdateHost(ctx context.Context, id int64, upd HostUpdate) (HostU
 		if quarantine != "" && liftsQuarantine(code, c) {
 			quarantine, code, res.Lifted = "", "", true
 		}
+		res.Quarantine = quarantine
 		key := c.TLSKey
 		if key != "" && s.cipher != nil {
 			if key, err = s.cipher.Encrypt(key); err != nil {
@@ -488,10 +493,13 @@ const (
 // projects to a different daemon under the old name.
 //
 //   - a unix:// or tcp:// address (any case) becomes kind 'tcp' with the same
-//     address, its scheme lowercased:
+//     address, its scheme lowercased, as long as it then passes the check a
+//     new tcp host does (ValidateTCPAddress: a path is fine; a user,
+//     password, query or fragment is not):
 //     the daemon it always reached, now as a remote host with its own scope
 //     (it no longer counts as the shared local host every user can see);
-//   - any other address cannot be dialled as a tcp host, so the row becomes
+//   - any other address — credentials in it included: an admin enters the
+//     address again rather than a live host keeping them — cannot be dialled as a tcp host, so the row becomes
 //     kind 'tcp', disabled AND quarantined (Host.Quarantine): no connection
 //     to it is made at all until an admin edits its address (or deletes it);
 //   - envTLS says the process environment carries Docker TLS settings
@@ -551,8 +559,12 @@ func (s *Store) MigrateStrayLocalHosts(ctx context.Context, envTLS bool) ([]stri
 		shown := RedactAddress(h.addr) // a legacy address may carry credentials
 		// Schemes compare case-insensitively here (url.Parse lowers them):
 		// "TCP://h:2376" is the same daemon as "tcp://h:2376".
-		u, perr := url.Parse(h.addr)
-		unixSocket := perr == nil && u.Scheme == "unix" && dialableDockerAddress(h.addr)
+		// The scheme is lowercased first, then the address must pass the same
+		// check a new tcp host does (ValidateTCPAddress): no user, password,
+		// query or fragment — a converted host must not keep credentials in
+		// its address — and a path after the port is fine.
+		addr, dialable := migratedAddress(h.addr)
+		unixSocket := dialable && strings.HasPrefix(addr, "unix://")
 		if envTLS && !unixSocket {
 			// The old local row took its TLS from the environment. Whatever its
 			// address looks like, unless it is a local socket, it may have been
@@ -564,9 +576,7 @@ func (s *Store) MigrateStrayLocalHosts(ctx context.Context, envTLS bool) ([]stri
 			out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q, reached with the TLS settings in DOCKER_TLS_VERIFY/DOCKER_CERT_PATH; converted to a tcp host and QUARANTINED so it is never dialled without TLS — edit its connection settings to add its CA, certificate and key, or delete it", h.id, h.name, shown))
 			continue
 		}
-		if dialableDockerAddress(h.addr) {
-			// Lowercase the scheme: the Docker client dials it as given.
-			addr := strings.ToLower(u.Scheme) + h.addr[len(u.Scheme):]
+		if dialable {
 			if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp', address = ? WHERE id = ?`, addr, h.id); err != nil {
 				return nil, err
 			}
@@ -576,7 +586,7 @@ func (s *Store) MigrateStrayLocalHosts(ctx context.Context, envTLS bool) ([]stri
 		if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp', disabled = 1, quarantine = ?, quarantine_code = ? WHERE id = ?`, quarantineBadAddress, QuarantineBadAddress, h.id); err != nil {
 			return nil, err
 		}
-		out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q, which is not a unix:// or tcp:// URL; converted to a tcp host and QUARANTINED — edit its address, or delete it", h.id, h.name, shown))
+		out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q, which is not a unix:///path or tcp://host:port address without a user, password, query or fragment; converted to a tcp host and QUARANTINED — edit its address, or delete it", h.id, h.name, shown))
 	}
 	if len(found) > 0 {
 		windows, err := maintenanceWindowsOnHost0(ctx, tx)
@@ -617,20 +627,16 @@ func maintenanceWindowsOnHost0(ctx context.Context, tx *sql.Tx) ([]windowRef, er
 	return out, rows.Err()
 }
 
-// dialableDockerAddress reports whether addr is a unix:// socket path or a
-// tcp://host:port URL, the two forms a tcp host (client.WithHost) dials.
-func dialableDockerAddress(addr string) bool {
-	u, err := url.Parse(addr)
-	if err != nil {
-		return false
+// migratedAddress lowercases a legacy address's scheme ("TCP://h:2376" is the
+// daemon "tcp://h:2376" reaches) and reports whether the result is an address
+// a new tcp host would be allowed (ValidateTCPAddress).
+func migratedAddress(addr string) (string, bool) {
+	i := strings.Index(addr, ":")
+	if i <= 0 {
+		return addr, false
 	}
-	switch u.Scheme {
-	case "unix":
-		return u.Host == "" && strings.HasPrefix(u.Path, "/") && len(u.Path) > 1
-	case "tcp":
-		return u.Hostname() != "" && u.Port() != "" && (u.Path == "" || u.Path == "/")
-	}
-	return false
+	norm := strings.ToLower(addr[:i]) + addr[i:]
+	return norm, ValidateTCPAddress(norm) == nil
 }
 
 // LocalHostWarnings describes local rows that don't look like the one

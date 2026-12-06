@@ -72,6 +72,32 @@ func patchHost(t *testing.T, srv *Server, hostID, uid int64, role, body string) 
 	return rec
 }
 
+type patchHostResult struct {
+	OK         bool    `json:"ok"`
+	Quarantine *string `json:"quarantine"`
+	Lifted     *bool   `json:"lifted"`
+}
+
+// patchResult decodes a PATCH /api/hosts/{id} response; both quarantine and
+// lifted must be present.
+func patchResult(t *testing.T, rec *httptest.ResponseRecorder) struct {
+	Quarantine string
+	Lifted     bool
+} {
+	t.Helper()
+	var r patchHostResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &r); err != nil {
+		t.Fatalf("PATCH response %q: %v", rec.Body.String(), err)
+	}
+	if !r.OK || r.Quarantine == nil || r.Lifted == nil {
+		t.Fatalf("PATCH response %q lacks ok/quarantine/lifted", rec.Body.String())
+	}
+	return struct {
+		Quarantine string
+		Lifted     bool
+	}{*r.Quarantine, *r.Lifted}
+}
+
 func lastAuditDetail(t *testing.T, st *store.Store, action string) string {
 	t.Helper()
 	entries, err := st.RecentAudit(context.Background(), 20, 0, nil, true)
@@ -108,8 +134,14 @@ func TestUpdateHost_ConnectionEditLiftsQuarantine(t *testing.T) {
 		`{"address":"` + migratedAddr + `"}`,
 		`{"tlsCa":""}`,
 	} {
-		if rec := patchHost(t, srv, id, admin, "admin", body); rec.Code != http.StatusOK {
+		rec := patchHost(t, srv, id, admin, "admin", body)
+		if rec.Code != http.StatusOK {
 			t.Fatalf("PATCH %s → %d (%s)", body, rec.Code, rec.Body.String())
+		}
+		// The response says the edit did not lift, and why the host is still
+		// quarantined.
+		if got := patchResult(t, rec); got.Lifted || got.Quarantine != host().Quarantine || got.Quarantine == "" {
+			t.Fatalf("PATCH %s response = %+v; want lifted false and the remaining reason", body, got)
 		}
 		if host().Quarantine == "" {
 			t.Fatalf("SECURITY: PATCH %s lifted a no-TLS quarantine while the host still dials plain HTTP", body)
@@ -135,8 +167,12 @@ func TestUpdateHost_ConnectionEditLiftsQuarantine(t *testing.T) {
 	// what changed without the values.
 	ca, cert, key := testTLS(t)
 	body, _ := json.Marshal(map[string]string{"tlsCa": ca, "tlsCert": cert, "tlsKey": key})
-	if rec := patchHost(t, srv, id, admin, "admin", string(body)); rec.Code != http.StatusOK {
+	rec := patchHost(t, srv, id, admin, "admin", string(body))
+	if rec.Code != http.StatusOK {
 		t.Fatalf("TLS edit → %d (%s)", rec.Code, rec.Body.String())
+	}
+	if got := patchResult(t, rec); !got.Lifted || got.Quarantine != "" {
+		t.Fatalf("lifting TLS edit response = %+v; want lifted true, no quarantine left", got)
 	}
 	h := host()
 	if h.Quarantine != "" || h.TLSCA != ca || h.TLSCert != cert || h.TLSKey != key || h.Address != migratedAddr {

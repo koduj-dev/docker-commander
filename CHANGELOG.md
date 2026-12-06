@@ -31,7 +31,11 @@ All notable changes to Docker Commander are documented here. The format follows
   host's address and TLS settings can now be changed in place through the API,
   admin only and audited. A recovery bundle keeps the quarantine. With Docker
   TLS settings in the environment, every extra local host that isn't a unix
-  socket is quarantined, whatever its address looks like. Adding or editing a
+  socket is quarantined, whatever its address looks like. A converted host is
+  only made live when its address passes the same check as a new host, so one
+  with a user and password in it is quarantined rather than kept with them.
+  `PATCH /api/hosts/{id}` answers with `lifted` and the remaining `quarantine`,
+  and the MCP `list_hosts` tool leaves stored credentials out of addresses. Adding or editing a
   TCP host now checks its settings: the address must be `unix:///path` or
   `tcp://host:port` (a path after the port is fine) with a lowercase scheme and
   no user, password, query or fragment, so `http(s)://` addresses and `tcp://`

@@ -41,19 +41,24 @@ rootless Docker or Podman socket. A local host now always uses the default
 socket, so at startup Docker Commander converts every such extra local host into
 the host it really was:
 
-- an address `unix:///path/to.sock` or `tcp://host:port` (in any letter case)
-  → a **TCP** host with the same address, scheme in lowercase, which reaches
-  the same daemon as before;
-- any other address (for example `ssh://…`) → a TCP host that is
-  **quarantined**: edit its address, or delete it and add the daemon again
-  with the right type;
+- an address `unix:///path/to.sock` or `tcp://host:port` (in any letter case,
+  optionally with a path after the port) → a **TCP** host with the same
+  address, scheme in lowercase, which reaches the same daemon as before;
+- any other address → a TCP host that is **quarantined**: edit its address, or
+  delete it and add the daemon again with the right type. That includes
+  `ssh://…`, malformed sockets such as `unix:/x.sock`, and an address with a
+  user, password, query or fragment (`tcp://user:pass@host:2376`): a
+  converted host never keeps credentials in a live address, so enter the
+  address again without them;
 - while `DOCKER_TLS_VERIFY` or `DOCKER_CERT_PATH` is set for Docker Commander,
   **every** extra local host that isn't a `unix://` socket, whatever its
   address looks like → a TCP host that is **quarantined**. The old local host
   took its TLS certificates from those variables; a TCP host uses only the
   certificates stored with it, so converted as is it would connect without TLS.
   Edit its connection settings to add its CA, certificate and key (and fix its
-  address if needed), or delete it.
+  address if needed), or delete it. A `unix://` socket is converted to a plain
+  socket host even then: TLS over a local socket is not supported, and nothing
+  crosses the network.
 
 A quarantined host is also disabled, but quarantine goes further: Docker
 Commander makes **no connection to it at all**, for the dashboard, deploys or
@@ -61,7 +66,9 @@ anything else, and every attempt fails with the reason. The monitor does not
 watch it either. Enabling it, or changing its alert email, does not lift the
 quarantine. Editing its connection settings does, once they fix what it was
 quarantined for: `PATCH /api/hosts/{id}` with `address`, `tlsCa`, `tlsCert`
-and/or `tlsKey` (fields left out keep their value).
+and/or `tlsKey` (fields left out keep their value). The response carries
+`lifted` (whether this edit lifted the quarantine) and `quarantine` (the reason
+still in force, empty when none), so an edit that didn't lift it is visible.
 
 - Quarantined for an address that can't be dialled: a new
   `unix:///path/to.sock` or `tcp://host:port` address lifts it. Adding
@@ -76,6 +83,10 @@ The settings are checked as a whole after the edit. A host stored with half a
 TLS pair (a certificate without its key, or the reverse) can only be edited
 together with a fix for the pair, and certificates that don't parse are
 refused rather than saved.
+
+Importing a recovery bundle restores hosts, quarantine included, as they were
+exported and does not check their connection settings again (as in 1.7.4; the
+import is admin only).
 
 The host keeps its id, so its projects stay attached. Deleting it works too.
 The host list in the API carries the reason as `quarantine`. The Hosts page
