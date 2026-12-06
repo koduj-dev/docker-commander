@@ -2,6 +2,7 @@ package docker
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -153,12 +154,13 @@ func TestClientDialDoesNotBlockOtherHosts(t *testing.T) {
 	t.Cleanup(m.Close)
 	release := make(chan struct{})
 	dialing := make(chan struct{})
-	m.newClient = func(h *store.Host) (*client.Client, error) {
+	m.newClient = func(h *store.Host) (*client.Client, io.Closer, error) {
 		if h.ID == slowID {
 			close(dialing)
 			<-release // stands in for an ssh handshake against a dead peer
 		}
-		return client.New(client.WithHost(h.Address))
+		c, err := client.New(client.WithHost(h.Address))
+		return c, nil, err
 	}
 
 	go func() { _, _ = m.Client(context.Background(), slowID) }()
@@ -188,12 +190,13 @@ func TestConcurrentClientCallsShareOneConnection(t *testing.T) {
 
 	var built int
 	var mu sync.Mutex
-	m.newClient = func(h *store.Host) (*client.Client, error) {
+	m.newClient = func(h *store.Host) (*client.Client, io.Closer, error) {
 		mu.Lock()
 		built++
 		mu.Unlock()
 		time.Sleep(10 * time.Millisecond) // widen the race window
-		return client.New(client.WithHost(h.Address))
+		c, err := client.New(client.WithHost(h.Address))
+		return c, nil, err
 	}
 
 	const callers = 8

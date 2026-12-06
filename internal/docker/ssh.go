@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/moby/moby/client"
@@ -51,11 +53,18 @@ func (e *HostKeyMismatchError) Error() string {
 // "user@host[:port]". Authentication uses the server's own SSH agent and/or
 // default private keys — no key material is stored in the app. The Docker API
 // then talks to the remote unix socket tunnelled through the SSH connection.
-func buildSSHClient(h *store.Host) (*client.Client, error) {
+//
+// The returned io.Closer owns the SSH connection. client.Client.Close only
+// closes idle HTTP connections, so without it every evicted client left its SSH
+// connection — socket, mux goroutines, a remote sshd session — open for good
+// (#387). Closing it retires the tunnel: the SSH connection goes away once the
+// last request still using it (a log stream, say) has finished.
+func buildSSHClient(h *store.Host) (*client.Client, io.Closer, error) {
 	sshConn, err := dialSSH(h)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	tun := &sshTunnel{c: sshConn}
 
 	// Custom transport: every HTTP request the Docker client makes is dialled
 	// to the remote daemon socket over the SSH connection. No Proxy is set, so a
@@ -63,8 +72,13 @@ func buildSSHClient(h *store.Host) (*client.Client, error) {
 	httpClient := &http.Client{
 		Transport: &http.Transport{
 			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-				return sshConn.Dial("unix", remoteDockerSocket)
+				return tun.dial("unix", remoteDockerSocket)
 			},
+			// A request still running when the client is retired hands its
+			// connection back to the idle pool afterwards, past the
+			// CloseIdleConnections of client.Close. Without a timeout an idle
+			// connection is kept for ever, and with it the retired tunnel.
+			IdleConnTimeout: 90 * time.Second,
 		},
 	}
 
@@ -73,10 +87,113 @@ func buildSSHClient(h *store.Host) (*client.Client, error) {
 	// WithHTTPClient must come LAST, ensuring our SSH-tunnelling transport (with
 	// its DialContext) is the one that survives — otherwise the client tries to
 	// resolve the "docker.ssh" placeholder over DNS and fails.
-	return client.New(
+	c, err := client.New(
 		client.WithHost("tcp://docker.ssh:2375"), // placeholder; our DialContext ignores the address
 		client.WithHTTPClient(httpClient),
 	)
+	if err != nil {
+		_ = sshConn.Close()
+		return nil, nil, err
+	}
+	return c, tun, nil
+}
+
+// sshConnCloser is what sshTunnel needs from an *ssh.Client; an interface so
+// the retire-then-drain bookkeeping can be tested without an SSH server.
+type sshConnCloser interface {
+	Dial(network, addr string) (net.Conn, error)
+	Close() error
+}
+
+// sshTunnel counts the connections opened through an SSH client so that
+// retiring it (Close) closes the SSH connection only once nothing uses it.
+type sshTunnel struct {
+	c       sshConnCloser
+	mu      sync.Mutex
+	open    int
+	retired bool
+	closed  bool
+}
+
+func (t *sshTunnel) dial(network, addr string) (net.Conn, error) {
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	t.open++
+	t.mu.Unlock()
+	conn, err := t.c.Dial(network, addr)
+	if err != nil {
+		t.release()
+		return nil, err
+	}
+	return &tunnelConn{Conn: conn, t: t}, nil
+}
+
+func (t *sshTunnel) release() {
+	t.mu.Lock()
+	t.open--
+	closeNow := t.retired && t.open == 0 && !t.closed
+	if closeNow {
+		t.closed = true
+	}
+	t.mu.Unlock()
+	if closeNow {
+		_ = t.c.Close()
+	}
+}
+
+// Close retires the tunnel: the SSH connection is closed now if idle, or when
+// its last connection closes.
+func (t *sshTunnel) Close() error {
+	t.mu.Lock()
+	t.retired = true
+	closeNow := t.open == 0 && !t.closed
+	if closeNow {
+		t.closed = true
+	}
+	t.mu.Unlock()
+	if closeNow {
+		return t.c.Close()
+	}
+	return nil
+}
+
+type tunnelConn struct {
+	net.Conn
+	t    *sshTunnel
+	once sync.Once
+}
+
+func (c *tunnelConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.t.release)
+	return err
+}
+
+// sshHandshakeTimeout bounds the whole SSH handshake (banner, key exchange,
+// authentication). ssh.ClientConfig.Timeout covers only the TCP connect, so a
+// peer that accepts and then stalls — sshd MaxStartups throttling, a host
+// frozen under load, a tarpit — held the handshake for ever (#386). A var so
+// tests can shorten it.
+var sshHandshakeTimeout = 20 * time.Second
+
+// sshDialHandshake is ssh.Dial with the handshake bounded by
+// sshHandshakeTimeout as well as the TCP connect by cfg.Timeout.
+func sshDialHandshake(addr string, cfg *ssh.ClientConfig) (*ssh.Client, error) {
+	conn, err := net.DialTimeout("tcp", addr, cfg.Timeout)
+	if err != nil {
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Now().Add(sshHandshakeTimeout))
+	c, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Time{}) // the connection is long-lived from here on
+	return ssh.NewClient(c, chans, reqs), nil
 }
 
 // dialSSH opens an SSH connection to the host, enforcing our host-key trust
@@ -86,7 +203,10 @@ func dialSSH(h *store.Host) (*ssh.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	auth := sshAuthMethods()
+	auth, closeAgent := sshAuthMethods()
+	// The agent is only needed to sign during authentication; its connection
+	// used to stay open until GC finalised it, one fd per dial (#387).
+	defer closeAgent()
 	if len(auth) == 0 {
 		return nil, fmt.Errorf("ssh: no auth available (start an ssh-agent or add a key under ~/.ssh)")
 	}
@@ -108,7 +228,7 @@ func dialSSH(h *store.Host) (*ssh.Client, error) {
 		Timeout: 10 * time.Second,
 	}
 
-	sshConn, err := ssh.Dial("tcp", addr, cfg)
+	sshConn, err := sshDialHandshake(addr, cfg)
 	if err != nil {
 		if hostKeyErr != nil {
 			return nil, hostKeyErr
@@ -249,7 +369,7 @@ func probeSSHHostKey(h *store.Host) (keyLine, fingerprint string, err error) {
 		Timeout: 10 * time.Second,
 	}
 
-	conn, dialErr := ssh.Dial("tcp", addr, cfg)
+	conn, dialErr := sshDialHandshake(addr, cfg)
 	if conn != nil {
 		_ = conn.Close()
 	}
@@ -264,13 +384,17 @@ func probeSSHHostKey(h *store.Host) (keyLine, fingerprint string, err error) {
 	return line, ssh.FingerprintSHA256(captured), nil
 }
 
-// sshAuthMethods gathers auth from the ssh-agent and default key files.
-func sshAuthMethods() []ssh.AuthMethod {
+// sshAuthMethods gathers auth from the ssh-agent and default key files. The
+// returned func closes the agent connection; call it once the handshake is
+// over.
+func sshAuthMethods() ([]ssh.AuthMethod, func()) {
 	var methods []ssh.AuthMethod
+	closeAgent := func() {}
 
 	if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {
 		if conn, err := net.Dial("unix", sock); err == nil {
 			methods = append(methods, ssh.PublicKeysCallback(agent.NewClient(conn).Signers))
+			closeAgent = func() { _ = conn.Close() }
 		}
 	}
 
@@ -292,5 +416,5 @@ func sshAuthMethods() []ssh.AuthMethod {
 			methods = append(methods, ssh.PublicKeys(signers...))
 		}
 	}
-	return methods
+	return methods, closeAgent
 }

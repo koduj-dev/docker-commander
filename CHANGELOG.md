@@ -20,6 +20,18 @@ All notable changes to Docker Commander are documented here. The format follows
   size** while it is read (a log a container writes into its project folder).
   Such files are stored as they were when reading began and listed at the end
   of the backup (#395).
+- **A stalled SSH host no longer freezes the whole UI.** The port prober,
+  diagnostics and stack file access dialled SSH while holding a lock every
+  Docker call needs, and the SSH handshake itself had no time limit, so one host
+  that accepted the connection and then went quiet hung every page and the
+  alert monitor for all hosts. The dial now happens outside the lock and the
+  handshake is bounded (#386).
+- **SSH connections no longer leak.** Every time a remote host's client was
+  dropped (a slow health check, a host edit, shutdown) its SSH connection stayed
+  open, along with a remote sshd session. It is now closed once the last
+  request using it ends. The ssh-agent connection is closed after each login,
+  and SSH diagnostics output can no longer be garbled by stdout and stderr
+  arriving at once (#387).
 - Editing a backup job that no longer exists returns 404 instead of
   reporting success (#399).
 - **APT publish no longer fails when context-commander releases at the same

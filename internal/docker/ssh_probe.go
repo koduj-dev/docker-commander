@@ -2,6 +2,7 @@ package docker
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/koduj-dev/docker-commander/internal/store"
@@ -18,12 +19,19 @@ const sshProbeMaxOutput = 256 * 1024
 // cap: it exists to sit on an SSH session's Stdout/Stderr, and a Write that
 // errors or short-returns would stall the session's read loop — the remote
 // command would hang instead of the extra bytes just being discarded.
+//
+// It is set as BOTH Stdout and Stderr, and x/crypto/ssh copies the two streams
+// from separate goroutines — hence the mutex (#387), the same reason x/crypto's
+// own CombinedOutput uses a locked writer.
 type boundedWriter struct {
+	mu  sync.Mutex
 	buf []byte
 	max int
 }
 
 func (w *boundedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if room := w.max - len(w.buf); room > 0 {
 		n := len(p)
 		if n > room {
@@ -34,7 +42,11 @@ func (w *boundedWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (w *boundedWriter) String() string { return string(w.buf) }
+func (w *boundedWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return string(w.buf)
+}
 
 // sshExec runs a single command on hostID's remote shell over the cached SSH
 // connection and returns its bounded combined output. It is the general-purpose

@@ -229,15 +229,29 @@ func (m *Manager) probeTarget(ctx context.Context, hostID int64) (probeDialer, s
 
 // sshClientFor returns a cached SSH connection for the host, dialing one on
 // first use. It is separate from the Docker client's own tunnel.
+//
+// The dial happens OUTSIDE the manager lock, like Client's: holding m.mu across
+// an SSH handshake froze every Docker call for every host, local included,
+// while one peer stalled (#386). Two racing callers may both dial; the first
+// to finish is kept and the other connection closed.
 func (m *Manager) sshClientFor(hostID int64, h *store.Host) (*ssh.Client, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if c, ok := m.sshConns[hostID]; ok {
+		m.mu.Unlock()
 		return c, nil
 	}
-	c, err := dialSSH(h)
+	m.mu.Unlock()
+
+	c, err := m.dialSSH(h)
 	if err != nil {
 		return nil, err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.sshConns[hostID]; ok {
+		_ = c.Close()
+		return existing, nil
 	}
 	m.sshConns[hostID] = c
 	return c, nil

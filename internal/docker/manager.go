@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 
@@ -28,6 +29,9 @@ type Manager struct {
 	// to ports on the remote host.
 	clients  map[int64]*client.Client
 	sshConns map[int64]*ssh.Client
+	// closers holds what a cached client owns beyond itself — the SSH
+	// connection of an ssh host's tunnel — closed whenever the client is.
+	closers map[int64]io.Closer
 
 	// diskCache holds the expensive `system df -v` report per host (see DiskReport).
 	diskCache *diskReportCache
@@ -36,7 +40,10 @@ type Manager struct {
 	// bookkeeping — caching, eviction, and not holding the lock across a dial —
 	// can be tested without a daemon or an SSH server. Production always uses
 	// buildClient.
-	newClient func(*store.Host) (*client.Client, error)
+	newClient func(*store.Host) (*client.Client, io.Closer, error)
+
+	// dialSSH opens the prober's own SSH connection; swappable for tests.
+	dialSSH func(*store.Host) (*ssh.Client, error)
 }
 
 // NewManager returns a manager that resolves hosts from the store.
@@ -45,8 +52,10 @@ func NewManager(s *store.Store) *Manager {
 		store:     s,
 		clients:   make(map[int64]*client.Client),
 		sshConns:  make(map[int64]*ssh.Client),
+		closers:   make(map[int64]io.Closer),
 		diskCache: newDiskReportCache(),
 		newClient: buildClient,
+		dialSSH:   dialSSH,
 	}
 }
 
@@ -79,7 +88,7 @@ func (m *Manager) Client(ctx context.Context, hostID int64) (*client.Client, err
 	if err != nil {
 		return nil, err
 	}
-	c, err := m.newClient(h)
+	c, closer, err := m.newClient(h)
 	if err != nil {
 		return nil, err
 	}
@@ -89,10 +98,13 @@ func (m *Manager) Client(ctx context.Context, hostID int64) (*client.Client, err
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if existing, ok := m.clients[hostID]; ok {
-		_ = c.Close()
+		closeClient(c, closer)
 		return existing, nil
 	}
 	m.clients[hostID] = c
+	if closer != nil {
+		m.closers[hostID] = closer
+	}
 	return c, nil
 }
 
@@ -134,8 +146,9 @@ func (m *Manager) Disconnect(hostID int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if c, ok := m.clients[hostID]; ok {
-		_ = c.Close()
+		closeClient(c, m.closers[hostID])
 		delete(m.clients, hostID)
+		delete(m.closers, hostID)
 	}
 	if c, ok := m.sshConns[hostID]; ok {
 		_ = c.Close()
@@ -147,18 +160,36 @@ func (m *Manager) Disconnect(hostID int64) {
 func (m *Manager) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, c := range m.clients {
-		_ = c.Close()
+	for id, c := range m.clients {
+		closeClient(c, m.closers[id])
 	}
 	for _, c := range m.sshConns {
 		_ = c.Close()
 	}
 	m.clients = make(map[int64]*client.Client)
 	m.sshConns = make(map[int64]*ssh.Client)
+	m.closers = make(map[int64]io.Closer)
 }
 
-// buildClient constructs a Docker client appropriate for the host kind.
-func buildClient(h *store.Host) (*client.Client, error) {
+// closeClient closes a Docker client and whatever it owns.
+func closeClient(c *client.Client, owned io.Closer) {
+	_ = c.Close()
+	if owned != nil {
+		_ = owned.Close()
+	}
+}
+
+// buildClient constructs a Docker client appropriate for the host kind, plus
+// anything it owns that its Close doesn't release (see buildSSHClient).
+func buildClient(h *store.Host) (*client.Client, io.Closer, error) {
+	if h.Kind == "ssh" {
+		return buildSSHClient(h)
+	}
+	c, err := buildPlainClient(h)
+	return c, nil, err
+}
+
+func buildPlainClient(h *store.Host) (*client.Client, error) {
 	// API-version negotiation is the SDK's default, so no option for it.
 	var opts []client.Opt
 
@@ -183,9 +214,6 @@ func buildClient(h *store.Host) (*client.Client, error) {
 			}
 			opts = append(opts, client.WithHTTPClient(httpClient))
 		}
-
-	case "ssh":
-		return buildSSHClient(h)
 
 	default:
 		return nil, fmt.Errorf("unknown host kind %q", h.Kind)
