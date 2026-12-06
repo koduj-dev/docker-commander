@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 )
 
 // GHSA-q958-wv77-w8v9 (related): a role's sections and host scope used to be
@@ -116,5 +117,79 @@ func TestEffectiveGrants_WriteReachIsSeparate(t *testing.T) {
 	}
 	if h, all, _ := st.SectionHosts(ctx, u, "alerts", false); all || len(h) != 0 {
 		t.Error("a section not held must reach nothing")
+	}
+}
+
+// Codex review 2026-12-06 #1: EffectiveGrants read a role's host scope and its
+// sections in two queries. An UpdateRole committing between them paired the
+// new write section with the old "every host" scope, so a role moving from
+// read-everywhere to write-on-host-7 briefly granted write everywhere.
+func TestEffectiveGrants_ConcurrentRoleUpdateIsNotMixed(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ctx := context.Background()
+
+	roleID, err := st.CreateRole(ctx, &Role{Name: "R", Sections: []RoleSection{{Section: "containers"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, err := st.CreateUser(ctx, &User{Username: "u", Role: "user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetUserRoles(ctx, uid, []int64{roleID}); err != nil {
+		t.Fatal(err)
+	}
+	u, err := st.UserByID(ctx, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	effectiveGrantsMidRead = func() {
+		effectiveGrantsMidRead = nil
+		go func() {
+			done <- st.UpdateRole(ctx, roleID, "R", "", []RoleSection{{Section: "containers", Write: true}}, []int64{7})
+		}()
+		// Give the update every chance to commit mid-read. If the read is one
+		// snapshot, the update waits for it and this just times out.
+		select {
+		case err := <-done:
+			done <- err
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	t.Cleanup(func() { effectiveGrantsMidRead = nil })
+
+	grants, err := st.EffectiveGrants(ctx, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	g := grants["containers"]
+	if g.WriteAllHosts {
+		t.Fatalf("SECURITY: a concurrent role update yielded write on every host: %+v", g)
+	}
+	oldShape := !g.Write && g.AllHosts
+	newShape := g.Write && g.WriteHosts[7] && !g.AllHosts
+	if !oldShape && !newShape {
+		t.Fatalf("grant is neither the old nor the new role: %+v", g)
+	}
+}
+
+func TestParseHostList(t *testing.T) {
+	if h, err := parseHostList(""); err != nil || h != nil {
+		t.Errorf(`"" = %v, %v; want nil (unscoped)`, h, err)
+	}
+	if h, err := parseHostList("7,12"); err != nil || len(h) != 2 || h[0] != 7 || h[1] != 12 {
+		t.Errorf(`"7,12" = %v, %v`, h, err)
+	}
+	if _, err := parseHostList("7,x"); err == nil {
+		t.Error("a malformed id must be an error, not a silently unscoped role")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -518,28 +519,26 @@ func (s *Store) RolesForUser(ctx context.Context, userID int64) ([]Role, error) 
 	return out, nil
 }
 
-// roleScopesForUser returns the host scope of every role the user holds, keyed by
-// role id. A role with no rows is absent from the map, which callers read as
-// "unscoped" — every host.
-func (s *Store) roleScopesForUser(ctx context.Context, userID int64) (map[int64][]int64, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT rh.role_id, rh.host_id
-		FROM role_hosts rh
-		JOIN user_roles ur ON ur.role_id = rh.role_id
-		WHERE ur.user_id = ?`, userID)
-	if err != nil {
-		return nil, err
+// effectiveGrantsMidRead is a test seam: called while EffectiveGrants is
+// reading a user's role grants. nil in production.
+var effectiveGrantsMidRead func()
+
+// parseHostList parses group_concat's comma-separated host ids. "" (no
+// role_hosts rows) means the role is unscoped, returned as nil.
+func parseHostList(list string) ([]int64, error) {
+	if list == "" {
+		return nil, nil
 	}
-	defer rows.Close()
-	out := map[int64][]int64{}
-	for rows.Next() {
-		var roleID, hostID int64
-		if err := rows.Scan(&roleID, &hostID); err != nil {
-			return nil, err
+	parts := strings.Split(list, ",")
+	out := make([]int64, 0, len(parts))
+	for _, p := range parts {
+		id, err := strconv.ParseInt(p, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("role host scope: %w", err)
 		}
-		out[roleID] = append(out[roleID], hostID)
+		out = append(out, id)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // EffectiveGrants computes a user's access per section: the union of their roles'
@@ -603,16 +602,16 @@ func (s *Store) EffectiveGrants(ctx context.Context, u *User) (map[string]Grant,
 		// migration from narrowing anyone.
 		add(sec, true, nil) // write capped below when the account is read-only
 	}
-	// The role's host scope, loaded once per request rather than per role-section
-	// row. A role absent from this map is unscoped.
-	scopes, err := s.roleScopesForUser(ctx, u.ID)
-	if err != nil {
-		return nil, err
-	}
-	// One join rather than RolesForUser: this runs on every gated request, and
-	// per-role round trips made it O(number of roles) queries per request.
+	// Sections and host scope come from ONE statement, so they are one snapshot
+	// of the role. Two queries used to read them, and an UpdateRole committing
+	// between the two paired the role's new sections with its old scope — a
+	// role moving from "read on every host" to "write on host 7" briefly granted
+	// write on every host. One join rather than RolesForUser, too: this runs on
+	// every gated request.
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT rs.role_id, rs.section, rs.write
+		SELECT rs.role_id, rs.section, rs.write,
+		       COALESCE((SELECT group_concat(rh.host_id) FROM role_hosts rh
+		                 WHERE rh.role_id = rs.role_id), '')
 		FROM role_sections rs
 		JOIN user_roles ur ON ur.role_id = rs.role_id
 		WHERE ur.user_id = ?`, u.ID)
@@ -620,14 +619,23 @@ func (s *Store) EffectiveGrants(ctx context.Context, u *User) (map[string]Grant,
 		return nil, err
 	}
 	defer rows.Close()
+	first := true
 	for rows.Next() {
 		var roleID int64
-		var section string
+		var section, hostList string
 		var write int
-		if err := rows.Scan(&roleID, &section, &write); err != nil {
+		if err := rows.Scan(&roleID, &section, &write, &hostList); err != nil {
 			return nil, err
 		}
-		add(section, write != 0, scopes[roleID])
+		if first && effectiveGrantsMidRead != nil {
+			effectiveGrantsMidRead()
+		}
+		first = false
+		hosts, err := parseHostList(hostList)
+		if err != nil {
+			return nil, err
+		}
+		add(section, write != 0, hosts)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
