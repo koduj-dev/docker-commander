@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -104,3 +105,61 @@ func TestZipToTarAcceptsAnUploadLargerThanTheOldMemoryCap(t *testing.T) {
 type zeroes struct{}
 
 func (zeroes) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+// emptyEntriesZip builds a zip of n empty files — the shape that costs no
+// extract budget but a record each in zip.NewReader's directory.
+func emptyEntriesZip(t *testing.T, n int, nameLen int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	pad := strings.Repeat("n", nameLen)
+	for i := range n {
+		if _, err := zw.CreateHeader(&zip.FileHeader{Name: fmt.Sprintf("%s%07d", pad, i), Method: zip.Store}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func lowerZipLimits(t *testing.T, entries, dirBytes uint64) {
+	t.Helper()
+	oe, od := MaxZipEntries, maxZipDirectoryBytes
+	MaxZipEntries, maxZipDirectoryBytes = entries, dirBytes
+	t.Cleanup(func() { MaxZipEntries, maxZipDirectoryBytes = oe, od })
+}
+
+// The extract budget never sees empty entries, yet zip.NewReader allocates a
+// record for each before returning: the directory is sized up first.
+func TestZipToTarRefusesTooManyEntries(t *testing.T) {
+	lowerZipLimits(t, 50, 64<<20)
+	if _, err := zipToTar(bytes.NewReader(emptyEntriesZip(t, 50, 0))); err != nil {
+		t.Fatalf("an archive at the limit should pass: %v", err)
+	}
+	_, err := zipToTar(bytes.NewReader(emptyEntriesZip(t, 51, 0)))
+	if !errors.Is(err, ErrArchiveTooManyEntries) || !strings.Contains(err.Error(), "51 entries") {
+		t.Fatalf("want too many entries, got %v", err)
+	}
+}
+
+// Few entries with huge names inflate the directory just the same.
+func TestZipToTarRefusesAnOversizedDirectory(t *testing.T) {
+	lowerZipLimits(t, 100_000, 4<<10)
+	_, err := zipToTar(bytes.NewReader(emptyEntriesZip(t, 20, 500)))
+	if !errors.Is(err, ErrArchiveTooManyEntries) || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("want the directory refused, got %v", err)
+	}
+}
+
+// Past 65535 entries the classic end record saturates at 0xFFFF and the real
+// count is in the zip64 record; reading only the former would let any count
+// through.
+func TestZipToTarReadsTheZip64EntryCount(t *testing.T) {
+	lowerZipLimits(t, 65535, 64<<20)
+	_, err := zipToTar(bytes.NewReader(emptyEntriesZip(t, 65536, 0)))
+	if !errors.Is(err, ErrArchiveTooManyEntries) || !strings.Contains(err.Error(), "65536 entries") {
+		t.Fatalf("want the zip64 count refused, got %v", err)
+	}
+}

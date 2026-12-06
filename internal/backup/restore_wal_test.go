@@ -53,6 +53,7 @@ func readMarker(t *testing.T, path string) string {
 // leftover -wal onto whatever database file it opens, without checking that
 // it belongs to it, so the restored database silently opened as the OLD data.
 func TestRestoreForceIgnoresStaleWAL(t *testing.T) {
+	realDBCheck(t)
 	dataDir := t.TempDir()
 	live := filepath.Join(dataDir, dbFileName)
 

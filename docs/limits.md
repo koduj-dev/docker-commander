@@ -27,6 +27,7 @@ in advance, and whether the number can be changed.
 | File upload into a container or volume, or an image build context | **2 GiB** | Written to a temporary file that is unlinked at once, so it costs no memory. |
 | Archive uploaded for **Extract** | **4 GiB** compressed | Over it, the upload is refused with a 413 that names the limit. A `.zip` is written to a temporary file in the system temp directory first (a zip is read from the end), unlinked at once; where that directory is a tmpfs, as `/tmp` often is, the file lives in RAM. `.tar` and `.tar.gz` stream straight through. |
 | Uploaded archive, after decompression | **512 MiB** | Protects against a zip or gzip bomb. |
+| Entries in an uploaded `.zip` | **100,000**, directory up to **64 MiB** | Over it, the upload is refused with a 413 before the archive is read: listing a zip takes memory for every entry, even an empty one. |
 | Idle time during a streaming upload | **2 minutes** | Counts silence, not total time. A slow large upload is fine; a stalled one is dropped. |
 | Any request's body, start to finish | **60 seconds** | Streaming routes use the idle limit above instead. |
 

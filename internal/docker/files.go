@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -268,6 +269,77 @@ func ArchiveTooLargeMessage() string {
 	return fmt.Sprintf("archive is larger than the %d KiB limit", MaxArchiveUploadBytes>>10)
 }
 
+// MaxZipEntries and maxZipDirectoryBytes bound a zip's central directory
+// (docs/limits.md). Vars so tests can lower them.
+var (
+	MaxZipEntries        uint64 = 100_000
+	maxZipDirectoryBytes uint64 = 64 << 20
+)
+
+// ErrArchiveTooManyEntries is returned for a zip whose directory is over
+// MaxZipEntries entries or maxZipDirectoryBytes.
+var ErrArchiveTooManyEntries = errors.New("archive has too many entries")
+
+// checkZipDirectory reads the entry count and directory size from the zip's
+// end record (zip64 when the classic fields overflow) and refuses a directory
+// over the limits. A file without a readable end record is left for
+// zip.NewReader to reject.
+func checkZipDirectory(r io.ReaderAt, size int64) error {
+	const (
+		endLen         = 22
+		zip64LocLen    = 20
+		zip64EndLen    = 56
+		endSig         = 0x06054b50
+		zip64LocSig    = 0x07064b50
+		zip64EndSig    = 0x06064b50
+		maxCommentSize = 0xFFFF
+	)
+	tail := int64(endLen + maxCommentSize)
+	if tail > size {
+		tail = size
+	}
+	buf := make([]byte, tail)
+	if _, err := r.ReadAt(buf, size-tail); err != nil && err != io.EOF {
+		return err
+	}
+	at := -1
+	for i := len(buf) - endLen; i >= 0; i-- {
+		if binary.LittleEndian.Uint32(buf[i:]) == endSig {
+			at = i
+			break
+		}
+	}
+	if at < 0 {
+		return nil
+	}
+	end := buf[at:]
+	entries := uint64(binary.LittleEndian.Uint16(end[10:]))
+	dirSize := uint64(binary.LittleEndian.Uint32(end[12:]))
+	if entries == 0xFFFF || dirSize == 0xFFFFFFFF || binary.LittleEndian.Uint32(end[16:]) == 0xFFFFFFFF {
+		endOff := size - tail + int64(at)
+		if endOff >= zip64LocLen {
+			loc := make([]byte, zip64LocLen)
+			if _, err := r.ReadAt(loc, endOff-zip64LocLen); err == nil && binary.LittleEndian.Uint32(loc) == zip64LocSig {
+				off := binary.LittleEndian.Uint64(loc[8:])
+				rec := make([]byte, zip64EndLen)
+				if off <= uint64(size-zip64EndLen) {
+					if _, err := r.ReadAt(rec, int64(off)); err == nil && binary.LittleEndian.Uint32(rec) == zip64EndSig {
+						entries = binary.LittleEndian.Uint64(rec[32:])
+						dirSize = binary.LittleEndian.Uint64(rec[40:])
+					}
+				}
+			}
+		}
+	}
+	if entries > MaxZipEntries {
+		return fmt.Errorf("%w: %d entries, the limit is %d", ErrArchiveTooManyEntries, entries, MaxZipEntries)
+	}
+	if dirSize > maxZipDirectoryBytes {
+		return fmt.Errorf("%w: its directory is %d MiB, the limit is %d MiB", ErrArchiveTooManyEntries, dirSize>>20, maxZipDirectoryBytes>>20)
+	}
+	return nil
+}
+
 // zipToTar converts an uploaded .zip into a TAR stream for CopyToContainer.
 //
 // A zip needs random access (its directory is at the end), so it has to be
@@ -292,6 +364,13 @@ func zipToTar(body io.Reader) (io.ReadCloser, error) {
 	if size > MaxArchiveUploadBytes {
 		spool.Close()
 		return nil, fmt.Errorf("%w: %s", ErrArchiveTooLarge, ArchiveTooLargeMessage())
+	}
+	// zip.NewReader allocates a record for every entry of the central
+	// directory before returning, and empty files and folders cost nothing
+	// against maxExtractBytes — so the directory is sized up first.
+	if err := checkZipDirectory(spool, size); err != nil {
+		spool.Close()
+		return nil, err
 	}
 	zr, err := zip.NewReader(spool, size)
 	if err != nil {

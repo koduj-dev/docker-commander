@@ -656,8 +656,10 @@ Nothing enforces the stop: restoring under a live process leaves it holding a
 database that no longer exists. Without `--force`, restore won't overwrite an
 existing installation, so a mistyped path can't destroy one.
 
-The archive is unpacked into a staging folder first; a corrupt or rejected
-archive leaves the installation as it was. Only then is the old installation
+The archive is unpacked into a staging folder first and checked: its gzip
+checksum, and that it holds the database and that the database passes SQLite's
+`integrity_check`. A corrupt, incomplete or rejected archive leaves the
+installation as it was. Only then is the old installation
 **moved aside, not deleted**: its database, the database's `-wal`/`-shm` files
 and its `projects/`, `project-templates/` and `project-revisions/` (whether or
 not the archive has them) go into `pre-restore-<time>-…/` in the data dir, and
@@ -673,6 +675,9 @@ While the swap runs, a `RESTORE-IN-PROGRESS` file in the data dir names the
 and both the server and another restore refuse to run until you decide: to
 undo, move everything from the named folder back into the data dir and delete
 the file; to finish, delete the file and run the restore again with `--force`.
+Each step of the swap is flushed to disk before the next, and the file is
+removed only once the swap is on disk, so after a power cut it still tells the
+truth.
 
 The leftover `-wal` of a crashed server matters here: SQLite would otherwise replay
 it over the restored database and silently open the old data. Project folders

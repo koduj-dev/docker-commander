@@ -182,6 +182,17 @@ func (m *Manager) evict(hostID int64) {
 	m.dropLocked(hostID)
 }
 
+// evictClient is evict for a health check that failed on cli: it drops the
+// host's cached client only while that is still cli.
+func (m *Manager) evictClient(hostID int64, cli *client.Client) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.clients[hostID] != cli {
+		return
+	}
+	m.dropLocked(hostID)
+}
+
 func (m *Manager) dropLocked(hostID int64) {
 	if c, ok := m.clients[hostID]; ok {
 		closeClient(c, m.closers[hostID])

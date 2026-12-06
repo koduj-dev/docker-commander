@@ -62,7 +62,9 @@ All notable changes to Docker Commander are documented here. The format follows
   project folders into `pre-restore-<time>-…/` (nothing is deleted) and only
   then puts the restored copy in place. Project folders are replaced instead of
   merged, so no file of an old project ends up in a restored one. A corrupt
-  archive or a failed step leaves the installation as it was, and restored
+  archive (a bad gzip checksum included), one without the database or with an
+  unreadable database, or a failed step leaves the installation as it was; the
+  swap is flushed to disk step by step, and restored
   folders keep the mode (setgid/sticky included; a replaced symlink lends its
   target's) and, when run as root, the owner of the ones they replace. A
   `RESTORE-IN-PROGRESS` marker names the `pre-restore-…` folder during the swap;
@@ -77,13 +79,16 @@ All notable changes to Docker Commander are documented here. The format follows
   Docker call needs, and the SSH handshake itself had no time limit, so one host
   that accepted the connection and then went quiet hung every page and the
   alert monitor for all hosts. The dial now happens outside the lock and the
-  handshake is bounded (#386).
+  handshake is bounded, and so is opening a connection to the remote Docker
+  socket: a host that stops answering after the handshake has its SSH
+  connection closed after 20 seconds (#386).
 - **SSH connections no longer leak.** Every time a remote host's client was
   dropped (a slow health check, a host edit, shutdown) its SSH connection stayed
   open, along with a remote sshd session. It is now closed once nothing has
   used it for two minutes, so an operation still holding the old client keeps
   working. A connection dialled while its host was being edited is no longer
-  kept. The ssh-agent connection is closed after each login,
+  kept, and a health check that fails late no longer drops the client that
+  replaced it. The ssh-agent connection is closed after each login,
   and SSH diagnostics output can no longer be garbled by stdout and stderr
   arriving at once (#387).
 - **Logs of containers with a TTY** (`tty: true` in compose, `docker run -t`)
@@ -94,7 +99,8 @@ All notable changes to Docker Commander are documented here. The format follows
   its CPU and memory read as 0: a `>` incident announced "back to normal" and
   then fired again on the next poll, and a `<` rule fired outright. A missed
   sample now counts as no reading, and a rule's duration counts only observed
-  readings: a gap restarts it, unless the incident is already open. A log rule that was switched off and on
+  readings: a gap restarts it, unless the incident is already open — whether
+  the stats call failed or the host's container list did. A log rule that was switched off and on
   quickly could also end up with two followers and alert twice per match (#389).
 - **Extracting a `.zip` no longer buffers it in the server's heap.** The upload
   was read into the process memory (up to 512 MiB, about twice that at peak),
@@ -103,7 +109,9 @@ All notable changes to Docker Commander are documented here. The format follows
   documented limit is 4 GiB. It is now written to a temporary file in the
   system temp directory, like other uploads (on a tmpfs `/tmp` that is still
   RAM, but not the server's). An archive over the 4 GiB limit is refused with a
-  413 that says so instead of "request body too large" (#390).
+  413 that says so instead of "request body too large", and so is a zip with
+  more than 100,000 entries or a directory over 64 MiB, whose listing alone
+  would take a lot of memory (#390).
 - Editing a backup job that no longer exists returns 404 instead of
   reporting success (#399).
 - **A restored seed volume keeps its driver and labels.** When a failed deploy
