@@ -11,6 +11,10 @@ fail until Docker Commander is restarted, which recreates it; they never fall
 back to another host. To stop using the local daemon, disable it instead. Every view and stream binds to the selected host, while the alert
 engine watches all of them.
 
+The local host is shared: every user can reach it whatever hosts their role is
+limited to. Disabling or deleting it therefore needs an **admin** account; a
+Hosts writer limited to some hosts can manage those hosts, not the local one.
+
 ![Hosts](images/hosts.png)
 
 ## Common tasks
@@ -30,6 +34,24 @@ don't: this is exactly what an attack looks like.
 **A server will be offline for a while.** Click the power button on its card to
 **disable** it. The monitor stops trying to reach it, so there are no retries,
 errors or unreachable alerts. Click it again when the server is back.
+
+**After an upgrade a host turned into a TCP host, or was disabled.** Older
+versions let a second *local* host be added with its own address — typically a
+rootless Docker or Podman socket. A local host now always uses the default
+socket, so at startup Docker Commander converts every such extra local host into
+the host it really was:
+
+- an address `unix:///path/to.sock` or `tcp://host:port` → a **TCP** host with
+  the same address, which reaches the same daemon as before;
+- any other address (for example `ssh://…`) → a TCP host that is **disabled**:
+  delete it and add the daemon again with the right type.
+
+Each conversion is written to the log (`hosts: host N (…) was a local host…`).
+A converted host is no longer the shared local host, so users whose role is
+limited to certain hosts need it added to their role to keep seeing it. An extra
+local host without an address, and an address stored on the built-in local host
+itself, are left alone and only reported in the log: both always mean the
+default socket.
 
 **Send one host's alerts to a different address.** Type it into **Alert email**
 on the host card and click **Save**. It replaces the global recipient for alerts

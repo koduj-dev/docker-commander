@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
+	"strings"
 	"time"
 )
 
@@ -209,6 +211,89 @@ func (s *Store) EnsureLocalHost(ctx context.Context) error {
 	}
 	_, err := s.insertHost(ctx, &Host{Name: "local", Kind: "local"})
 	return err
+}
+
+// MigrateStrayLocalHosts converts the extra `kind = 'local'` rows an older
+// database may hold — any local row other than host 0 (the lowest id) that
+// carries an address — into ordinary remote hosts. CreateHost used to accept
+// such rows and buildClient used to dial their address, so they were a
+// rootless/podman socket or another daemon in all but name. Since local rows
+// always use the default socket, leaving them alone would silently send their
+// projects to a different daemon under the old name.
+//
+//   - a unix:// or tcp:// address becomes kind 'tcp' with the same address:
+//     the daemon it always reached, now as a remote host with its own scope
+//     (it no longer counts as the shared local host every user can see);
+//   - any other address cannot be dialled as a tcp host, so the row becomes
+//     kind 'tcp' AND disabled, shown as disabled on the Hosts page until an
+//     admin re-adds it correctly.
+//
+// It returns one line per migrated row, for the startup log. Idempotent.
+func (s *Store) MigrateStrayLocalHosts(ctx context.Context) ([]string, error) {
+	primary, err := s.LocalHostID(ctx)
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `SELECT id, name, address FROM hosts WHERE kind = 'local' AND id != ? AND address != '' ORDER BY id`, primary)
+	if err != nil {
+		return nil, err
+	}
+	type stray struct {
+		id         int64
+		name, addr string
+	}
+	var found []stray
+	for rows.Next() {
+		var h stray
+		if err := rows.Scan(&h.id, &h.name, &h.addr); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		found = append(found, h)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, h := range found {
+		if dialableDockerAddress(h.addr) {
+			if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp' WHERE id = ?`, h.id); err != nil {
+				return nil, err
+			}
+			out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q; converted to a tcp host with that address", h.id, h.name, h.addr))
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE hosts SET kind = 'tcp', disabled = 1 WHERE id = ?`, h.id); err != nil {
+			return nil, err
+		}
+		out = append(out, fmt.Sprintf("host %d (%q) was a local host with address %q, which is not a unix:// or tcp:// URL; converted to a tcp host and DISABLED — delete it and add the daemon again", h.id, h.name, h.addr))
+	}
+	return out, tx.Commit()
+}
+
+// dialableDockerAddress reports whether addr is a unix:// socket path or a
+// tcp://host:port URL, the two forms a tcp host (client.WithHost) dials.
+func dialableDockerAddress(addr string) bool {
+	u, err := url.Parse(addr)
+	if err != nil {
+		return false
+	}
+	switch u.Scheme {
+	case "unix":
+		return u.Host == "" && strings.HasPrefix(u.Path, "/") && len(u.Path) > 1
+	case "tcp":
+		return u.Hostname() != "" && u.Port() != "" && (u.Path == "" || u.Path == "/")
+	}
+	return false
 }
 
 // LocalHostWarnings describes local rows that don't look like the one

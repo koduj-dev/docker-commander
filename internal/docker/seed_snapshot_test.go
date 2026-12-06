@@ -257,5 +257,13 @@ func TestSeedSnapshotRecreatesARemovedVolume_Integration(t *testing.T) {
 	out, stderr, code, err := execCapture(ctx, cli, id, []string{"cat", "/data/index.html"})
 	if err != nil || code != 0 || strings.TrimSpace(out) != "kept" {
 		t.Errorf("restored content = %q (%v %s), want \"kept\"", out, err, stderr)
+	}	// Recreated as it was made, not as a bare volume: the seed labels are how
+	// DC finds its seed volumes.
+	info, err := cli.VolumeInspect(ctx, vol, client.VolumeInspectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Volume.Labels[seedVolLabel] != slug || info.Volume.Labels[seedRelLabel] != "html" {
+		t.Errorf("recreated volume labels = %v, want the seed labels", info.Volume.Labels)
 	}
 }

@@ -178,8 +178,8 @@ func buildClient(h *store.Host) (*client.Client, error) {
 		// local row are in every scope, so an address here would let whoever
 		// wrote the row point everyone's unnamed-host requests at their own
 		// daemon (GHSA-9cp3-6qrv-wpvq). Only the operator's own environment
-		// decides where "local" is. Old rows with an address are reported at
-		// startup (store.LocalHostWarnings).
+		// decides where "local" is. Extra old local rows with an address are
+		// converted to tcp hosts at startup (store.MigrateStrayLocalHosts).
 		opts = append(opts, client.FromEnv)
 
 	case "tcp":

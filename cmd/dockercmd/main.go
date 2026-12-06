@@ -542,6 +542,13 @@ func runServer(shutdownCtx context.Context) error {
 	if err := st.EnsureLocalHost(ctx); err != nil {
 		return err
 	}
+	migrated, err := st.MigrateStrayLocalHosts(ctx)
+	if err != nil {
+		return fmt.Errorf("migrate stray local hosts: %w", err)
+	}
+	for _, m := range migrated {
+		log.Printf("hosts: %s", m)
+	}
 	if warns, err := st.LocalHostWarnings(ctx); err == nil {
 		for _, w := range warns {
 			log.Printf("hosts: %s", w)

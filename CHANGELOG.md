@@ -20,9 +20,12 @@ All notable changes to Docker Commander are documented here. The format follows
 - **Host 0 is the local host and nothing else.** Requests that don't name a host
   no longer fall back to another host when the local host was deleted. A
   second local host can't be added, and a local host always uses the default
-  Docker socket (or `DOCKER_HOST`), never an address stored on its row; extra
-  or addressed local rows from an older database are reported at startup
-  (GHSA-9cp3-6qrv-wpvq).
+  Docker socket (or `DOCKER_HOST`), never an address stored on its row. An
+  extra local host with a `unix://` or `tcp://` address from an older database
+  is converted at startup into a TCP host with that address, so it keeps
+  reaching the same daemon; one with any other address is converted and
+  disabled. Disabling or deleting the local host, which every user shares,
+  needs an admin (GHSA-9cp3-6qrv-wpvq).
 - **Revoked sessions end everywhere.** The MCP sign-in (OAuth consent) page and
   every open live connection (logs and stats, container shells, events, image
   pulls and pushes) now check that the session is still valid, so signing out,
@@ -32,6 +35,10 @@ All notable changes to Docker Commander are documented here. The format follows
   doesn't exist (GHSA-7jmp-rrpg-9372).
 
 ### Fixed
+
+- **A restored seed volume keeps its driver and labels.** When a failed deploy
+  had removed a seeded volume, the restore recreated it as a plain local volume:
+  an NFS or other driver volume came back on local disk, without its labels.
 
 - **APT publish no longer fails when context-commander releases at the same
   time.** Both projects publish into the shared `koduj-dev/apt` repository. When

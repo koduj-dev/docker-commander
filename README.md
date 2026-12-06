@@ -135,7 +135,7 @@ setting.
 ## 🧪 Tested
 
 Alongside **~1200 Go unit tests** and **~420 frontend tests**, the repo carries
-**168 adversarial "pentest" cases** that assert attacks are rejected, an
+**169 adversarial "pentest" cases** that assert attacks are rejected, an
 integration tier against real Docker daemons, and deploys to separate daemons
 over TCP and SSH. Engine 24 to 29 and recent Compose releases are tested
 nightly. See [How it's tested](docs/testing.md) and

@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/types/volume"
 	"github.com/moby/moby/client"
 )
 
@@ -39,6 +41,33 @@ type snapVolume struct {
 	name    string
 	existed bool
 	tar     string // the volume's content as CopyFromContainer returned it
+	// How the volume was made, so a restore that has to recreate it (the failed
+	// deploy removed it) makes the same volume: an NFS or other driver volume
+	// must not come back as a plain local one, nor lose its labels (the seed
+	// labels are how DC finds its seed volumes).
+	driver     string
+	driverOpts map[string]string
+	labels     map[string]string
+}
+
+// snapVolumeOf records an existing volume, as inspected, for the snapshot.
+func snapVolumeOf(name, tar string, vol volume.Volume) snapVolume {
+	return snapVolume{
+		name: name, existed: true, tar: tar,
+		driver:     vol.Driver,
+		driverOpts: maps.Clone(vol.Options),
+		labels:     maps.Clone(vol.Labels),
+	}
+}
+
+// createOptions recreates the volume exactly as it was snapshotted.
+func (v snapVolume) createOptions() client.VolumeCreateOptions {
+	return client.VolumeCreateOptions{
+		Name:       v.name,
+		Driver:     v.driver,
+		DriverOpts: maps.Clone(v.driverOpts),
+		Labels:     maps.Clone(v.labels),
+	}
 }
 
 // SnapshotSeedVolumes copies out the current content of every seed volume the
@@ -71,7 +100,8 @@ func (m *Manager) SnapshotSeedVolumes(ctx context.Context, hostID int64, slug st
 			continue
 		}
 		seen[name] = true
-		if _, err := cli.VolumeInspect(ctx, name, client.VolumeInspectOptions{}); err != nil {
+		info, err := cli.VolumeInspect(ctx, name, client.VolumeInspectOptions{})
+		if err != nil {
 			if cerrdefs.IsNotFound(err) {
 				s.vols = append(s.vols, snapVolume{name: name})
 				continue
@@ -79,7 +109,7 @@ func (m *Manager) SnapshotSeedVolumes(ctx context.Context, hostID int64, slug st
 			s.Discard(ctx)
 			return nil, fmt.Errorf("inspect seed volume %s: %w", name, err)
 		}
-		v := snapVolume{name: name, existed: true, tar: filepath.Join(dir, fmt.Sprintf("%d.tar", len(s.vols)))}
+		v := snapVolumeOf(name, filepath.Join(dir, fmt.Sprintf("%d.tar", len(s.vols))), info.Volume)
 		opened = append(opened, name)
 		if err := m.saveVolume(ctx, hostID, name, v.tar, &budget); err != nil {
 			s.Discard(ctx)
@@ -137,7 +167,7 @@ func (s *SeedSnapshot) Restore(ctx context.Context) error {
 			}
 			continue
 		}
-		if err := s.m.replaceVolume(ctx, s.hostID, v.name, v.tar); err != nil {
+		if err := s.m.replaceVolume(ctx, s.hostID, v); err != nil {
 			errs = append(errs, fmt.Errorf("restore %s: %w", v.name, err))
 		}
 	}
@@ -153,17 +183,25 @@ func (s *SeedSnapshot) Restore(ctx context.Context) error {
 // removed it (`down -v`, a recreated project). It is created explicitly first:
 // the volume file browser's helper refuses a missing volume rather than let
 // Docker create it implicitly (GHSA-7jmp-rrpg-9372), and that refusal is right
-// for browsing, not for putting a volume back. VolumeCreate with an existing
-// name is a no-op.
-func (m *Manager) replaceVolume(ctx context.Context, hostID int64, volume, tarPath string) error {
+// for browsing, not for putting a volume back. It is recreated with the
+// driver, driver options and labels the snapshot recorded.
+func (m *Manager) replaceVolume(ctx context.Context, hostID int64, v snapVolume) error {
+	name, tarPath := v.name, v.tar
 	cli, err := m.Client(ctx, hostID)
 	if err != nil {
 		return err
 	}
-	if _, err := cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: volume}); err != nil {
-		return fmt.Errorf("recreate the volume: %w", err)
+	// Only a missing volume is recreated, with the driver, options and labels
+	// it had: creating over an existing one could conflict on the driver, and
+	// would not change it anyway.
+	if _, err := cli.VolumeInspect(ctx, name, client.VolumeInspectOptions{}); cerrdefs.IsNotFound(err) {
+		if _, err := cli.VolumeCreate(ctx, v.createOptions()); err != nil {
+			return fmt.Errorf("recreate the volume: %w", err)
+		}
+	} else if err != nil {
+		return fmt.Errorf("inspect the volume: %w", err)
 	}
-	id, err := m.volumeHelper(ctx, hostID, volume)
+	id, err := m.volumeHelper(ctx, hostID, name)
 	if err != nil {
 		return err
 	}
