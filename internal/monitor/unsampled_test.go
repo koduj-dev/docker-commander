@@ -1,0 +1,84 @@
+package monitor
+
+import (
+	"testing"
+
+	"github.com/koduj-dev/docker-commander/internal/store"
+)
+
+// #389: a container whose stats call failed this poll stays in the snapshot
+// with Sampled=false and zeroed CPU/MEM. Read as 0, a `>` incident announced
+// "back to normal" exactly when a pegged container's stats timed out, then
+// fired afresh on the next good poll.
+func TestUnsampledContainerDoesNotResolveACPUMemIncident(t *testing.T) {
+	m, st, ctx := newAlertMonitor(t)
+	id := addRule(t, st, ctx, "Memory", "warning", 5, "mem", 0)
+	cs := busyContainer()
+	m.ready(id, cs.ID)
+	m.evalResourceRules(ctx, snapOf(cs), hostsOf(cs))
+	if n := len(events(t, st, ctx)); n != 1 {
+		t.Fatalf("setup: want the firing, got %d events", n)
+	}
+
+	failed := cs
+	failed.Sampled, failed.MemPercent, failed.CPUPercent, failed.MemBytes = false, 0, 0, 0
+	m.evalResourceRules(ctx, snapOf(failed), hostsOf(failed))
+
+	evs := events(t, st, ctx)
+	if len(evs) != 1 {
+		t.Fatalf("a failed stats sample produced %d events (want only the original firing): %+v", len(evs), evs)
+	}
+	if states, _ := st.ListAlertStates(ctx); len(states) != 1 {
+		t.Fatalf("the incident must stay open across a failed sample, got %d states", len(states))
+	}
+
+	// The next good poll continues the same incident — no new firing.
+	m.evalResourceRules(ctx, snapOf(cs), hostsOf(cs))
+	if n := len(events(t, st, ctx)); n != 1 {
+		t.Errorf("the incident restarted after one failed sample: %d events", n)
+	}
+}
+
+// #389: the same zero fired a `<` rule outright.
+func TestUnsampledContainerDoesNotFireABelowRule(t *testing.T) {
+	m, st, ctx := newAlertMonitor(t)
+	id, err := st.CreateAlertRule(ctx, &store.AlertRule{
+		Name: "Idle", Enabled: true, Type: "resource",
+		Config:   `{"metric":"cpu","op":"<","threshold":1,"durationSec":30}`,
+		Severity: "warning",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := busyContainer()
+	cs.Sampled, cs.CPUPercent = false, 0
+	m.ready(id, cs.ID)
+	m.evalResourceRules(ctx, snapOf(cs), hostsOf(cs))
+	if evs := events(t, st, ctx); len(evs) != 0 {
+		t.Fatalf("an unsampled container fired a `<` rule: %+v", evs)
+	}
+	// And a measured 0 still does: the guard is about missing data, not zero.
+	cs.Sampled = true
+	m.evalResourceRules(ctx, snapOf(cs), hostsOf(cs))
+	if evs := events(t, st, ctx); len(evs) != 1 {
+		t.Fatalf("a measured idle container should fire the `<` rule, got %d events", len(evs))
+	}
+}
+
+// #389: a stopped follower whose goroutine finishes after a replacement started
+// for the same key must not delete the replacement's entry — that made the next
+// reconcile start a duplicate follower, and every log match alert twice.
+func TestStoppedFollowerDoesNotForgetItsReplacement(t *testing.T) {
+	m, _, _ := newAlertMonitor(t)
+	old := &follower{cancel: func() {}}
+	replacement := &follower{cancel: func() {}}
+	m.logCancels["1:c1"] = replacement // old was stopped and replaced meanwhile
+	m.forgetFollower("1:c1", old)      // the old goroutine's cleanup runs late
+	if m.logCancels["1:c1"] != replacement {
+		t.Fatal("the old follower's cleanup removed its replacement's entry")
+	}
+	m.forgetFollower("1:c1", replacement)
+	if _, ok := m.logCancels["1:c1"]; ok {
+		t.Error("a follower's own cleanup should remove its entry")
+	}
+}

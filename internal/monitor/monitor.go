@@ -100,12 +100,18 @@ type ContainerStat struct {
 // metric returns the value a rule's metric names, and whether it is available.
 // cpu_total divides by the core count so a threshold means the same thing on a
 // 2-core box and a 64-core one.
+//
+// CPU and memory are unavailable when this poll's stats call for the container
+// failed (Sampled false): the zeroes then are "no reading", not "idle". Read as
+// 0 they resolved a `>` incident ("MEM back to normal") exactly when a pegged
+// container's stats call timed out, then fired it afresh on the next good poll,
+// and fired a `<` rule outright (#389).
 func (cs ContainerStat) metric(name string) (float64, bool) {
 	switch name {
 	case "mem":
-		return cs.MemPercent, true
+		return cs.MemPercent, cs.Sampled
 	case "cpu_total":
-		if cs.CPUCores <= 0 {
+		if !cs.Sampled || cs.CPUCores <= 0 {
 			return 0, false // without a core count the figure would be a guess
 		}
 		return cs.CPUPercent / cs.CPUCores, true
@@ -114,7 +120,7 @@ func (cs ContainerStat) metric(name string) (float64, bool) {
 	case "nettx_rate":
 		return cs.NetTxRate, cs.NetTxRateOK
 	default:
-		return cs.CPUPercent, true
+		return cs.CPUPercent, cs.Sampled
 	}
 }
 
@@ -153,7 +159,7 @@ type Monitor struct {
 	restarts  map[string][]time.Time // container id -> recent start timestamps
 
 	logMu      sync.Mutex
-	logCancels map[string]context.CancelFunc // "ruleID:cid" -> cancel
+	logCancels map[string]*follower // "ruleID:cid" -> running follower
 
 	healthMu sync.RWMutex
 	health   map[int64]HostHealth // host id -> reachability
@@ -171,7 +177,7 @@ func New(st *store.Store, dm *docker.Manager, hist history.Store) *Monitor {
 		history:       hist,
 		snapshot:      make(map[string]ContainerStat),
 		restarts:      make(map[string][]time.Time),
-		logCancels:    make(map[string]context.CancelFunc),
+		logCancels:    make(map[string]*follower),
 		health:        make(map[int64]HostHealth),
 		statsInterval: defaultStatsInterval,
 		dispatcher:    newDispatcher(st),
@@ -972,9 +978,9 @@ func (m *Monitor) reconcileLogFollowers(ctx context.Context) {
 
 	// Stop followers no longer wanted.
 	m.logMu.Lock()
-	for key, cancel := range m.logCancels {
+	for key, f := range m.logCancels {
 		if _, ok := want[key]; !ok {
-			cancel()
+			f.cancel()
 			delete(m.logCancels, key)
 		}
 	}
@@ -988,14 +994,11 @@ func (m *Monitor) ensureFollower(ctx context.Context, key string, r store.AlertR
 		return
 	}
 	fctx, cancel := context.WithCancel(ctx)
-	m.logCancels[key] = cancel
+	f := &follower{cancel: cancel}
+	m.logCancels[key] = f
 	m.logMu.Unlock()
 
-	go runFollower(cancel, func() {
-		m.logMu.Lock()
-		delete(m.logCancels, key)
-		m.logMu.Unlock()
-	}, func() error {
+	go runFollower(cancel, func() { m.forgetFollower(key, f) }, func() error {
 		// tail "0": only match new lines, never the historical backlog.
 		return m.docker.StreamLogs(fctx, hostID, cid, true, "0", func(l docker.LogLine) {
 			if cfg.match(l.Message) {
@@ -1023,8 +1026,25 @@ func runFollower(cancel context.CancelFunc, cleanup func(), stream func() error)
 func (m *Monitor) stopAllFollowers() {
 	m.logMu.Lock()
 	defer m.logMu.Unlock()
-	for key, cancel := range m.logCancels {
-		cancel()
+	for key, f := range m.logCancels {
+		f.cancel()
+		delete(m.logCancels, key)
+	}
+}
+
+// follower is one running log follower. Entries are compared by pointer: the
+// key alone can't tell an old follower from its replacement.
+type follower struct{ cancel context.CancelFunc }
+
+// forgetFollower drops key's entry when it still belongs to f. A follower that
+// was stopped (rule disabled, stopAllFollowers) and replaced before its
+// goroutine finished used to delete its REPLACEMENT's entry on the way out; the
+// next reconcile then started a duplicate follower and every match alerted
+// twice (#389) — the generation bug the WebSocket hub already guards against.
+func (m *Monitor) forgetFollower(key string, f *follower) {
+	m.logMu.Lock()
+	defer m.logMu.Unlock()
+	if m.logCancels[key] == f {
 		delete(m.logCancels, key)
 	}
 }

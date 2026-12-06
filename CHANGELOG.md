@@ -35,6 +35,12 @@ All notable changes to Docker Commander are documented here. The format follows
 - **Logs of containers with a TTY** (`tty: true` in compose, `docker run -t`)
   work: the live view showed `unrecognized stream: 50`, the REST and MCP log
   fetch returned nothing, and log alert rules never fired for them (#388).
+- **CPU and memory alert rules no longer flap on a missed stats sample.** When
+  a container's stats call failed or timed out (typically while it was pegged),
+  its CPU and memory read as 0: a `>` incident announced "back to normal" and
+  then fired again on the next poll, and a `<` rule fired outright. A missed
+  sample now counts as no reading. A log rule that was switched off and on
+  quickly could also end up with two followers and alert twice per match (#389).
 - Editing a backup job that no longer exists returns 404 instead of
   reporting success (#399).
 - **APT publish no longer fails when context-commander releases at the same
