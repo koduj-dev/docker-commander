@@ -250,11 +250,23 @@ func (m *Manager) UploadExtract(ctx context.Context, hostID int64, id, destDir, 
 	}
 }
 
-// maxZipUploadBytes caps the compressed .zip spooled for Extract. It matches
-// the request limit the handlers set (docs/limits.md: 4 GiB compressed); the
-// decompressed output stays capped at maxExtractBytes. A var so a test can
+// MaxArchiveUploadBytes caps the compressed archive uploaded for Extract
+// (docs/limits.md: 4 GiB). The HTTP handlers bound the body with it too; the
+// decompressed output stays capped at maxExtractBytes. A var so tests can
 // lower it.
-var maxZipUploadBytes int64 = 4 << 30
+var MaxArchiveUploadBytes int64 = 4 << 30
+
+// ErrArchiveTooLarge is returned when an Extract upload is over
+// MaxArchiveUploadBytes.
+var ErrArchiveTooLarge = errors.New("archive is larger than the upload limit")
+
+// ArchiveTooLargeMessage is the operator-facing text for ErrArchiveTooLarge.
+func ArchiveTooLargeMessage() string {
+	if MaxArchiveUploadBytes >= 1<<20 {
+		return fmt.Sprintf("archive is larger than the %d MiB limit", MaxArchiveUploadBytes>>20)
+	}
+	return fmt.Sprintf("archive is larger than the %d KiB limit", MaxArchiveUploadBytes>>10)
+}
 
 // zipToTar converts an uploaded .zip into a TAR stream for CopyToContainer.
 //
@@ -272,14 +284,14 @@ func zipToTar(body io.Reader) (io.ReadCloser, error) {
 	// Unlinked at once: the descriptor keeps the data, and nothing is left
 	// behind if the process dies.
 	_ = os.Remove(spool.Name())
-	size, err := io.Copy(spool, io.LimitReader(body, maxZipUploadBytes+1))
+	size, err := io.Copy(spool, io.LimitReader(body, MaxArchiveUploadBytes+1))
 	if err != nil {
 		spool.Close()
 		return nil, err
 	}
-	if size > maxZipUploadBytes {
+	if size > MaxArchiveUploadBytes {
 		spool.Close()
-		return nil, fmt.Errorf("archive is larger than the %d MiB limit", maxZipUploadBytes>>20)
+		return nil, fmt.Errorf("%w: %s", ErrArchiveTooLarge, ArchiveTooLargeMessage())
 	}
 	zr, err := zip.NewReader(spool, size)
 	if err != nil {

@@ -70,13 +70,13 @@ func TestZipToTarConvertsAndJails(t *testing.T) {
 // #390: a zip over the compressed limit must be refused as too large, not cut
 // off and then misreported as "not a valid .zip archive".
 func TestZipToTarRefusesAnOversizedUploadByName(t *testing.T) {
-	old := maxZipUploadBytes
-	maxZipUploadBytes = 1 << 10
-	t.Cleanup(func() { maxZipUploadBytes = old })
+	old := MaxArchiveUploadBytes
+	MaxArchiveUploadBytes = 1 << 10
+	t.Cleanup(func() { MaxArchiveUploadBytes = old })
 	z := buildZip(t, map[string]string{"big.bin": strings.Repeat("x", 4<<10)})
 	big := append(bytes.Repeat([]byte{0}, 2<<10), z...) // compressed size well over 1 KiB
 	_, err := zipToTar(bytes.NewReader(big))
-	if err == nil || !strings.Contains(err.Error(), "larger than") {
+	if !errors.Is(err, ErrArchiveTooLarge) || !strings.Contains(err.Error(), "larger than") {
 		t.Fatalf("want a size error, got %v", err)
 	}
 }
