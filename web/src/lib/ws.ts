@@ -37,6 +37,9 @@ export class LiveSocket {
     const ws = new WebSocket(wsUrl("/api/ws"));
     this.ws = ws;
 
+    // The `this.ws !== ws` checks in onopen/onmessage/onerror are defence in
+    // depth: close() detaches a socket's handlers, so they can't run for one
+    // the client has let go of.
     ws.onopen = () => {
       if (this.ws !== ws) return;
       const reconnect = this.opened;

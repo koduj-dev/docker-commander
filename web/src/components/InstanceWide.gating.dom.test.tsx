@@ -35,7 +35,7 @@ vi.mock("../lib/api", async (importOriginal) => {
       composeFragment: () => Promise.resolve({ id: "9", name: "pgcommon", description: "", source: "user", deletable: true, content: "x-pg: &pg\n" }),
       projectTemplate: () => Promise.resolve({ id: "7", name: "mine", files: [{ path: "compose.yml", content: "services: {}\n" }] }),
       templateFiles: () => Promise.resolve([{ name: "compose.yml", content: "services: {}\n", size: 13, isDir: false }]),
-      alertRules: () => Promise.resolve([{ id: 3, name: "cpu", type: "resource", enabled: true, severity: "warning", metric: "cpu", threshold: 90, durationSec: 60, cooldownSec: 300, webhookIds: [] }]),
+      alertRules: () => Promise.resolve([{ id: 3, name: "cpu", type: "resource", enabled: true, severity: "warning", metric: "cpu", threshold: 90, durationSec: 60, cooldownSec: 300, webhookIds: [] }, { id: 4, name: "gone", type: "state", target: "*", enabled: true, severity: "warning", config: "{}", cooldownSec: 300 }]),
       webhooks: () => Promise.resolve([]),
       updateAlertRule,
       registries: () => Promise.resolve([{ id: 1, name: "ghcr", address: "ghcr.io", username: "bot" }]),
@@ -220,7 +220,7 @@ describe("Alert rules", () => {
   it("disables toggle and delete, and opens a rule read-only", async () => {
     myAccess.mockResolvedValue(access(false));
     await render(<Rules />);
-    const row = [...container.querySelectorAll("tr, .card")].find((r) => r.textContent?.includes("cpu") && r.querySelector('button[aria-disabled="true"]'));
+    const row = [...container.querySelectorAll("tr")].find((r) => r.textContent?.includes("cpu") && r.querySelector('button[aria-disabled="true"]'));
     expect(row).toBeDefined();
     const buttons = [...row!.querySelectorAll("button")] as HTMLButtonElement[];
     const view = buttons.find((b) => b.title === "View")!;
@@ -232,11 +232,29 @@ describe("Alert rules", () => {
     const form = container.querySelector("form")!;
     const save = [...form.querySelectorAll("button")].find((b) => b.textContent?.includes("Save changes")) as HTMLButtonElement;
     expect(disabledWithReason(save)).toBe(true);
-    expect((form.querySelector("input") as HTMLInputElement).closest("fieldset")!.disabled).toBe(true);
+    // Text stays selectable and copyable: read-only, not disabled.
+    const texts = [...form.querySelectorAll("input.input")] as HTMLInputElement[];
+    expect(texts.length).toBeGreaterThan(0);
+    expect(texts.every((i) => i.readOnly && !i.disabled)).toBe(true);
+    expect(form.querySelector("fieldset")).toBeNull();
+    const choices = [...form.querySelectorAll('select, input[type="checkbox"]')] as (HTMLSelectElement | HTMLInputElement)[];
+    expect(choices.length).toBeGreaterThan(0);
+    expect(choices.every((c) => c.disabled)).toBe(true);
     expect(form.querySelector('[role="note"]')?.textContent).toContain("on every host");
     // Enter in a field submits a form even with its button disabled.
     await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
     expect(updateAlertRule).not.toHaveBeenCalled();
+  });
+
+  it("disables the event toggles of a state rule opened read-only", async () => {
+    myAccess.mockResolvedValue(access(false));
+    await render(<Rules />);
+    const row = [...container.querySelectorAll("tr")].find((r) => r.textContent?.includes("gone"))!;
+    await act(async () => (row.querySelector('button[title="View"]') as HTMLButtonElement).click());
+    const form = container.querySelector("form")!;
+    const toggles = [...form.querySelectorAll('button[type="button"]')].filter((b) => b.textContent?.trim() !== "Close") as HTMLButtonElement[];
+    expect(toggles.length).toBeGreaterThan(0);
+    expect(toggles.every((b) => b.disabled)).toBe(true);
   });
 
   it("leaves them enabled for a writer on every host, and Edit opens an editable rule", async () => {
@@ -248,7 +266,8 @@ describe("Alert rules", () => {
     const form = container.querySelector("form")!;
     const save = [...form.querySelectorAll("button")].find((b) => b.textContent?.includes("Save changes")) as HTMLButtonElement;
     expect(save.disabled).toBe(false);
-    expect(form.querySelector("fieldset")!.disabled).toBe(false);
+    expect([...form.querySelectorAll("input.input")].some((i) => (i as HTMLInputElement).readOnly)).toBe(false);
+    expect([...form.querySelectorAll("select")].some((c) => c.disabled)).toBe(false);
   });
 });
 

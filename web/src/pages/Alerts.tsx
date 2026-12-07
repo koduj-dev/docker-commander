@@ -754,7 +754,8 @@ export function Rules() {
 }
 
 // viewOnly: an account that can't change instance-wide rules can still open
-// one to see how it is set up; every field is disabled and Save is refused.
+// one to see how it is set up: text fields are read-only (their text can still
+// be selected and copied), choices are disabled, and Save is refused.
 function RuleForm({ hooks, existing, onDone, viewOnly = false }: { hooks: Webhook[]; existing?: AlertRule | null; onDone: () => void; viewOnly?: boolean }) {
   // Prefill from an existing rule when editing (config is a raw JSON string).
   const cfg: Record<string, unknown> = (() => { try { return existing ? JSON.parse(existing.config) : {}; } catch { return {}; } })();
@@ -827,15 +828,14 @@ function RuleForm({ hooks, existing, onDone, viewOnly = false }: { hooks: Webhoo
 
   return (
     <form onSubmit={submit} className="card p-5 space-y-4">
-      <fieldset disabled={viewOnly} className="space-y-4 min-w-0 border-0 p-0 m-0">
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div>
           <label className="label">Rule name</label>
-          <input className="input" value={name} onChange={(e) => setName(e.target.value)} required />
+          <input className="input" readOnly={viewOnly} value={name} onChange={(e) => setName(e.target.value)} required />
         </div>
         <div>
           <label className="label">Type</label>
-          <select className="input" value={type} onChange={(e) => setType(e.target.value as AlertType)}>
+          <select className="input" disabled={viewOnly} value={type} onChange={(e) => setType(e.target.value as AlertType)}>
             <option value="state">Container state</option>
             <option value="resource">Resource threshold</option>
             <option value="log">Log pattern</option>
@@ -845,7 +845,7 @@ function RuleForm({ hooks, existing, onDone, viewOnly = false }: { hooks: Webhoo
         </div>
         <div>
           <label className="label">Target (container name contains, blank = all)</label>
-          <input className="input" value={target} onChange={(e) => setTarget(e.target.value)} placeholder="*" />
+          <input className="input" readOnly={viewOnly} value={target} onChange={(e) => setTarget(e.target.value)} placeholder="*" />
         </div>
       </div>
 
@@ -858,6 +858,7 @@ function RuleForm({ hooks, existing, onDone, viewOnly = false }: { hooks: Webhoo
               <button
                 key={ev.id}
                 type="button"
+                disabled={viewOnly}
                 onClick={() =>
                   setEvents((prev) => {
                     const n = new Set(prev);
@@ -877,7 +878,7 @@ function RuleForm({ hooks, existing, onDone, viewOnly = false }: { hooks: Webhoo
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
           <div>
             <label className="label">Metric</label>
-            <select className="input" value={metric} onChange={(e) => setMetric(e.target.value as Metric)}>
+            <select className="input" disabled={viewOnly} value={metric} onChange={(e) => setMetric(e.target.value as Metric)}>
               <option value="cpu">CPU % (of one core)</option>
               <option value="cpu_total">CPU % (of all cores)</option>
               <option value="mem">Memory % (of container limit)</option>
@@ -896,18 +897,18 @@ function RuleForm({ hooks, existing, onDone, viewOnly = false }: { hooks: Webhoo
           </div>
           <div>
             <label className="label">Operator</label>
-            <select className="input" value={op} onChange={(e) => setOp(e.target.value as ">" | "<")}>
+            <select className="input" disabled={viewOnly} value={op} onChange={(e) => setOp(e.target.value as ">" | "<")}>
               <option value=">">above</option>
               <option value="<">below</option>
             </select>
           </div>
           <div>
             <label className="label">{isRateMetric(metric) ? "Threshold (MiB/s)" : "Threshold %"}</label>
-            <input className="input" type="number" value={threshold} onChange={(e) => setThreshold(+e.target.value)} />
+            <input className="input" readOnly={viewOnly} type="number" value={threshold} onChange={(e) => setThreshold(+e.target.value)} />
           </div>
           <div>
             <label className="label">For (seconds)</label>
-            <input className="input" type="number" value={duration} onChange={(e) => setDuration(+e.target.value)} />
+            <input className="input" readOnly={viewOnly} type="number" value={duration} onChange={(e) => setDuration(+e.target.value)} />
           </div>
         </div>
       )}
@@ -915,10 +916,10 @@ function RuleForm({ hooks, existing, onDone, viewOnly = false }: { hooks: Webhoo
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
           <div>
             <label className="label">Pattern</label>
-            <input className="input" value={pattern} onChange={(e) => setPattern(e.target.value)} placeholder="ERROR | panic | OOM" required />
+            <input className="input" readOnly={viewOnly} value={pattern} onChange={(e) => setPattern(e.target.value)} placeholder="ERROR | panic | OOM" required />
           </div>
           <label className="flex items-center gap-2 text-sm pb-2">
-            <input type="checkbox" checked={isRegex} onChange={(e) => setIsRegex(e.target.checked)} />
+            <input type="checkbox" disabled={viewOnly} checked={isRegex} onChange={(e) => setIsRegex(e.target.checked)} />
             Treat as regular expression
           </label>
         </div>
@@ -927,11 +928,11 @@ function RuleForm({ hooks, existing, onDone, viewOnly = false }: { hooks: Webhoo
         <div className="grid grid-cols-2 gap-4">
           <div>
             <label className="label">Restarts</label>
-            <input className="input" type="number" value={count} onChange={(e) => setCount(+e.target.value)} />
+            <input className="input" readOnly={viewOnly} type="number" value={count} onChange={(e) => setCount(+e.target.value)} />
           </div>
           <div>
             <label className="label">Within (seconds)</label>
-            <input className="input" type="number" value={windowSec} onChange={(e) => setWindowSec(+e.target.value)} />
+            <input className="input" readOnly={viewOnly} type="number" value={windowSec} onChange={(e) => setWindowSec(+e.target.value)} />
           </div>
         </div>
       )}
@@ -940,18 +941,18 @@ function RuleForm({ hooks, existing, onDone, viewOnly = false }: { hooks: Webhoo
           <div className="grid grid-cols-3 gap-4">
             <div>
               <label className="label">Metric</label>
-              <select className="input" value={netMetric} onChange={(e) => setNetMetric(e.target.value as "netdrops" | "neterrors")}>
+              <select className="input" disabled={viewOnly} value={netMetric} onChange={(e) => setNetMetric(e.target.value as "netdrops" | "neterrors")}>
                 <option value="netdrops">Dropped packets</option>
                 <option value="neterrors">Interface errors</option>
               </select>
             </div>
             <div>
               <label className="label">Increase by at least</label>
-              <input className="input" type="number" value={netThreshold} onChange={(e) => setNetThreshold(+e.target.value)} />
+              <input className="input" readOnly={viewOnly} type="number" value={netThreshold} onChange={(e) => setNetThreshold(+e.target.value)} />
             </div>
             <div>
               <label className="label">Within (seconds)</label>
-              <input className="input" type="number" value={netWindowSec} onChange={(e) => setNetWindowSec(+e.target.value)} />
+              <input className="input" readOnly={viewOnly} type="number" value={netWindowSec} onChange={(e) => setNetWindowSec(+e.target.value)} />
             </div>
           </div>
           <span className="block text-xs text-muted mt-1">
@@ -964,7 +965,7 @@ function RuleForm({ hooks, existing, onDone, viewOnly = false }: { hooks: Webhoo
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div>
           <label className="label">Severity</label>
-          <select className="input" value={severity} onChange={(e) => setSeverity(e.target.value as Severity)}>
+          <select className="input" disabled={viewOnly} value={severity} onChange={(e) => setSeverity(e.target.value as Severity)}>
             <option value="info">Info</option>
             <option value="warning">Warning</option>
             <option value="critical">Critical</option>
@@ -972,7 +973,7 @@ function RuleForm({ hooks, existing, onDone, viewOnly = false }: { hooks: Webhoo
         </div>
         <div>
           <label className="label">Webhook (optional)</label>
-          <select className="input" value={webhookId ?? ""} onChange={(e) => setWebhookId(e.target.value ? +e.target.value : null)}>
+          <select className="input" disabled={viewOnly} value={webhookId ?? ""} onChange={(e) => setWebhookId(e.target.value ? +e.target.value : null)}>
             <option value="">— none —</option>
             {hooks.map((h) => (
               <option key={h.id} value={h.id}>{h.name}</option>
@@ -981,12 +982,12 @@ function RuleForm({ hooks, existing, onDone, viewOnly = false }: { hooks: Webhoo
         </div>
         <div>
           <label className="label">Cooldown (seconds)</label>
-          <input className="input" type="number" value={cooldown} onChange={(e) => setCooldown(+e.target.value)} />
+          <input className="input" readOnly={viewOnly} type="number" value={cooldown} onChange={(e) => setCooldown(+e.target.value)} />
         </div>
       </div>
 
       <label className="flex items-center gap-2 text-sm">
-        <input type="checkbox" checked={email} onChange={(e) => {
+        <input type="checkbox" disabled={viewOnly} checked={email} onChange={(e) => {
           setEmail(e.target.checked);
           // Prefill on first enable only — never overwrite what the user typed.
           if (e.target.checked && !emails.trim() && me?.email) setEmails(me.email);
@@ -996,7 +997,7 @@ function RuleForm({ hooks, existing, onDone, viewOnly = false }: { hooks: Webhoo
       {email && (
         <label className="block">
           <span className="label">Recipients</span>
-          <input className="input" value={emails} onChange={(e) => setEmails(e.target.value)}
+          <input className="input" readOnly={viewOnly} value={emails} onChange={(e) => setEmails(e.target.value)}
             placeholder="ops@example.com, oncall@example.com" />
           <span className="block text-xs text-muted mt-1">
             {me?.email
@@ -1006,7 +1007,6 @@ function RuleForm({ hooks, existing, onDone, viewOnly = false }: { hooks: Webhoo
         </label>
       )}
 
-      </fieldset>
       <div className="flex justify-end gap-2">
         {viewOnly && <span className="text-xs text-muted mr-auto self-center" role="note">{instanceWideReason("alerts")}</span>}
         <button type="button" className="btn-ghost" onClick={onDone}>{viewOnly ? "Close" : "Cancel"}</button>

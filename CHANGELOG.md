@@ -212,8 +212,13 @@ All notable changes to Docker Commander are documented here. The format follows
   over the sign-in screen (the refused action's own error included), the live
   connection stops retrying until the next sign-in (also after signing out,
   and without a second connection when signing straight back in), the host
-  chosen in the sidebar is forgotten, and an image build refused for a lost
-  session signs out too (#394).
+  chosen in the sidebar is forgotten along with the host list, and an image
+  build refused for a lost session signs out too (#394).
+- **The host switcher and the pages agree on the host.** When nothing usable
+  was stored, the switcher showed a fallback (the first host, for an account
+  that can't see the local one; or the local host, in place of a disabled one)
+  while pages asked the local host or the stored one, and were refused. The
+  host it shows is now the one pages use.
 - **Typing while a file saves is kept.** In the project and template editors,
   text typed while Save was in flight was replaced by the saved copy, also
   when it was typed back to the original text (#398).

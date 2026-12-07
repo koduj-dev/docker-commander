@@ -3,6 +3,7 @@ import { resetAlertStream } from "./alertStream";
 import { clearScans } from "./portscanCache";
 import { resetAccessCache } from "../auth/access";
 import { clearHostSelection } from "./host";
+import { resetHostList } from "./hostList";
 
 // Everything the browser remembers about the person who was signed in.
 //
@@ -20,4 +21,5 @@ export function clearUserState(): void {
   clearScans();
   resetAccessCache();
   clearHostSelection();
+  resetHostList();
 }
