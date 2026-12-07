@@ -137,10 +137,13 @@ export function ContainerTable({ runningOnly = false, withControls = false, refr
         message: <BulkResultList results={resp.results} nameFor={nameFor} />,
       });
       setSelected(new Set());
-      await load();
+    } catch (e) {
+      // The request itself failed (403, 5xx): no per-container summary to show.
+      await dialogs.alert({ title: `${label} failed`, message: errorMessage(e) });
     } finally {
       setBulkBusy(false);
     }
+    await load();
   };
 
   // Bulk pull: preview the DISTINCT images behind the selection (several

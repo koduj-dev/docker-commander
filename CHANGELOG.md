@@ -80,12 +80,16 @@ All notable changes to Docker Commander are documented here. The format follows
 
 - **The UI follows per-host write access.** Downloads that need write
   (export, file downloads, image save) appear only where the account can write
-  on the host being viewed, Profile → Access says where a write applies
-  ("change on local + 1 host(s), view elsewhere"), and the "New …" actions of
-  records that apply to every host (registries, alert rules and import, log
-  parsing rules, service blocks, shared definitions, adding a host) are
-  disabled with an explanation for an account that can't write them on every
-  host.
+  on the host being viewed (the local host counts as local whichever way it
+  is selected), Profile → Access says where a write applies ("change on local
+  + 1 host, view elsewhere", "change on the local host only"), and every
+  control that changes a record applying to every host is disabled with an
+  explanation for an account that can't write it on every host: creating,
+  editing, toggling, duplicating, renaming and deleting registries, alert
+  rules (and importing them), log parsing rules, presets, service blocks and
+  shared definitions (also from the New project builder and "Save as preset"
+  in the editor), and adding a host. Their files and definitions open
+  read-only instead.
 - **Moving a project that allows host paths** explains, before saving, that
   keeping the setting needs write access to Hosts on the new host, and the
   refusal says to untick "Allow host paths" or ask an admin. Moving a project
@@ -185,7 +189,8 @@ All notable changes to Docker Commander are documented here. The format follows
   `latest`/`X.Y` only ever point at an image the release has signed. A new
   **Publish** workflow does this after every release (#396).
 - **Failed actions say so.** Start, Stop and Restart of a container (list and
-  detail) show the server's error, e.g. "port is already allocated". A failed
+  detail, and bulk actions) show the server's error, e.g. "port is already
+  allocated", and so does a failed "Ack all" of alerts or image build. A failed
   Stop/Restart/Remove of a stack, which the server reports as `{ok:false}`, and
   a busy stack (409) show an error instead of looking successful. Delete,
   revoke and toggle actions on Hosts, Registries, Backup jobs, MCP tokens,
@@ -203,7 +208,9 @@ All notable changes to Docker Commander are documented here. The format follows
 - **An ended session goes back to the sign-in screen.** When the session
   expires or is signed out from another device, the first refused request
   signs the tab out, with a note saying why, instead of pages showing empty
-  lists and actions failing silently (#394).
+  lists and actions failing silently. An open dialog is closed, the live
+  connection stops retrying until the next sign-in (also after signing out),
+  and an image build refused for a lost session signs out too (#394).
 - **Typing while a file saves is kept.** In the project and template editors,
   text typed while Save was in flight was replaced by the saved copy (#398).
 - The alert feed ignores a slow answer for filters that have since changed,

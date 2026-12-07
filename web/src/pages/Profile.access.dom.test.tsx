@@ -16,12 +16,14 @@ vi.mock("../lib/api", () => ({
       effective: [
         { section: "containers", write: true, from: ["Ops"], allHosts: true, hosts: [], writeAllHosts: false, writeHosts: [2] },
         { section: "images", write: true, from: ["Ops"], allHosts: true, hosts: [], writeAllHosts: true, writeHosts: [] },
+        // Write on the local host only, its row (id 1) listed: not "+ 1 host".
+        { section: "networks", write: true, from: ["Ops"], allHosts: true, hosts: [], writeAllHosts: false, writeHosts: [1] },
         { section: "volumes", write: false, from: ["Ops"], allHosts: true, hosts: [], writeAllHosts: false, writeHosts: [] },
       ],
     }),
     sessions: () => Promise.resolve([]),
     factors: () => Promise.resolve([]),
-    hosts: () => Promise.resolve([]),
+    hosts: () => Promise.resolve([{ id: 1, name: "local", kind: "local", address: "" }, { id: 2, name: "staging", kind: "tcp", address: "" }]),
     passkeySupport: () => Promise.resolve({ available: true, reason: "" }),
     version: () => Promise.resolve({ version: "test" }),
   },
@@ -50,13 +52,18 @@ const row = (label: string) => [...container.querySelectorAll("tr")].find((r) =>
 
 describe("Profile access: where a write applies", () => {
   it("says a host-scoped write changes only there", () => {
-    expect(row("Containers").textContent).toContain("change on local + 1 host(s)");
+    expect(row("Containers").textContent).toContain("change on local + 1 host,");
     expect(row("Containers").textContent).toContain("view elsewhere");
   });
 
   it("keeps 'view and change' for a write on every host", () => {
     expect(row("Images").textContent).toContain("view and change");
     expect(row("Images").textContent).not.toContain("elsewhere");
+  });
+
+  it("does not count the local host's row as another host, nor say '+ 0'", () => {
+    expect(row("Networks").textContent).toContain("change on the local host only");
+    expect(row("Networks").textContent).not.toContain("+");
   });
 
   it("view only stays view only", () => {

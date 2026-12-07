@@ -22,6 +22,7 @@ import { useDockerEventTick } from "../lib/dockerEvents";
 import { composeOutputText } from "../lib/composeOutput";
 import { deployProjectWithPolicyGate, restoreRevisionWithPolicyGate } from "../lib/deployPolicy";
 import { resolveServiceState } from "../lib/composeState";
+import { gated, useInstanceWideBlocked } from "../components/InstanceWide";
 
 type Output = { title: string; text: string; ok: boolean };
 type Kind = "deploy" | "down" | "restart";
@@ -1376,6 +1377,9 @@ function NewProjectModal({ hosts, onClose, onCreated }: { hosts: Host[]; onClose
   const [file, setFile] = useState<File | null>(null);
   const [customOpen, setCustomOpen] = useState(false);
   const [customFragOpen, setCustomFragOpen] = useState(false);
+  // Templates, service blocks and shared definitions apply to every host:
+  // saving or deleting one needs Projects write on every host.
+  const catalogBlocked = useInstanceWideBlocked("projects");
   const [builderTab, setBuilderTab] = useState<BuilderTab>("services");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -1547,7 +1551,7 @@ function NewProjectModal({ hosts, onClose, onCreated }: { hosts: Host[]; onClose
                     </div>
                     <div className="text-xs text-muted">{t.description}</div>
                   </button>
-                  {t.deletable && <button type="button" className="btn-ghost px-2 py-1 text-danger" title="Delete template" onClick={() => deleteItem("template", t.id, t.name)}><Trash2 className="h-3.5 w-3.5" /></button>}
+                  {t.deletable && <button type="button" className="btn-ghost px-2 py-1 text-danger disabled:opacity-40" {...gated(catalogBlocked, "projects", "Delete template")} onClick={() => deleteItem("template", t.id, t.name)}><Trash2 className="h-3.5 w-3.5" /></button>}
                 </div>
               ))}
             </div>
@@ -1608,7 +1612,7 @@ function NewProjectModal({ hosts, onClose, onCreated }: { hosts: Host[]; onClose
                   </div>
                   {customOpen
                     ? <CustomBlockForm onClose={() => setCustomOpen(false)} onSaved={() => { setCustomOpen(false); loadCatalog(); }} />
-                    : <button type="button" className="btn-ghost px-3 py-1.5 text-sm" onClick={() => setCustomOpen(true)}><Plus className="h-4 w-4" /> Custom service…</button>}
+                    : <button type="button" className="btn-ghost px-3 py-1.5 text-sm disabled:opacity-40" {...gated(catalogBlocked, "projects")} onClick={() => setCustomOpen(true)}><Plus className="h-4 w-4" /> Custom service…</button>}
                 </div>
               )}
 
@@ -1632,7 +1636,7 @@ function NewProjectModal({ hosts, onClose, onCreated }: { hosts: Host[]; onClose
                                 </div>
                                 <div className="text-xs text-muted">{f.description}</div>
                               </button>
-                              {f.deletable && <button type="button" className="btn-ghost px-1.5 py-1 text-danger" title="Delete definition" onClick={() => deleteItem("fragment", f.id, f.name)}><Trash2 className="h-3.5 w-3.5" /></button>}
+                              {f.deletable && <button type="button" className="btn-ghost px-1.5 py-1 text-danger disabled:opacity-40" {...gated(catalogBlocked, "projects", "Delete definition")} onClick={() => deleteItem("fragment", f.id, f.name)}><Trash2 className="h-3.5 w-3.5" /></button>}
                             </div>
                           </div>
                         );
@@ -1641,7 +1645,7 @@ function NewProjectModal({ hosts, onClose, onCreated }: { hosts: Host[]; onClose
                   )}
                   {customFragOpen
                     ? <CustomFragmentForm onClose={() => setCustomFragOpen(false)} onSaved={() => { setCustomFragOpen(false); loadCatalog(); }} />
-                    : <button type="button" className="btn-ghost px-3 py-1.5 text-sm" onClick={() => setCustomFragOpen(true)}><Plus className="h-4 w-4" /> Custom definition…</button>}
+                    : <button type="button" className="btn-ghost px-3 py-1.5 text-sm disabled:opacity-40" {...gated(catalogBlocked, "projects")} onClick={() => setCustomFragOpen(true)}><Plus className="h-4 w-4" /> Custom definition…</button>}
                 </div>
               )}
 
@@ -1706,6 +1710,8 @@ export function ProjectEditor({ project, composeAvailable, deployed, stack, onCl
   const [active, setActive] = useState<string>("");
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState("");
+  // A preset applies to every host: saving one needs Projects write everywhere.
+  const presetBlocked = useInstanceWideBlocked("projects");
   const [profiles, setProfiles] = useState<string[]>([]);
   const [selectedProfiles, setSelectedProfiles] = useState<string[]>(() => getPref<string[]>(`projects.profiles.${project.slug}`, []));
   // Seeded from the project prop, then updated locally right after a
@@ -1787,12 +1793,13 @@ export function ProjectEditor({ project, composeAvailable, deployed, stack, onCl
   const original = files?.find((f) => f.name === active)?.content ?? "";
   const dirty = files != null && active !== "" && draft !== original;
 
-  // afterSave is the file and text a save just wrote. The reload that follows
-  // must not replace what was typed while the save was in flight (#398): it
-  // takes the server's copy only when the editor still holds exactly the saved
-  // text of that file, and otherwise leaves the draft alone (the file then
-  // shows as unsaved, which it is).
-  const loadFiles = useCallback((select?: string, afterSave?: { name: string; text: string }) => {
+  // afterSave is the file and text a save just wrote, and the file's content
+  // before it. The reload that follows must not replace what was typed while
+  // the save was in flight (#398): it takes the server's copy only when the
+  // editor still holds that file as saved or as it was before the save, and
+  // otherwise leaves the draft alone (the file then shows as unsaved, which it
+  // is). A file opened during the save stays open.
+  const loadFiles = useCallback((select?: string, afterSave?: { name: string; text: string; before: string }) => {
     return api.projectFiles(project.id).then((fs) => {
       setFiles(fs);
       setActive((cur) => {
@@ -1800,7 +1807,7 @@ export function ProjectEditor({ project, composeAvailable, deployed, stack, onCl
         const pick = fs.find((f) => !f.isDir && f.name === want) ?? fs.find((f) => f.name === "compose.yml") ?? fs.find((f) => !f.isDir);
         if (pick) {
           if (!afterSave) setDraft(pick.content);
-          else setDraft((prev) => (pick.name === afterSave.name && prev === afterSave.text ? pick.content : prev));
+          else setDraft((prev) => (pick.name === afterSave.name && (prev === afterSave.text || prev === afterSave.before) ? pick.content : prev));
         }
         return pick?.name ?? "";
       });
@@ -1821,8 +1828,12 @@ export function ProjectEditor({ project, composeAvailable, deployed, stack, onCl
     setBusy("save");
     // No select on the reload: the file open NOW stays open, even if another
     // one was opened while the save was in flight.
-    const name = active, text = draft;
-    try { await api.writeProjectFile(project.id, name, text); await loadFiles(undefined, { name, text }); }
+    // before: the file as the editor had it from the server when the save
+    // started. Showing that after the save means nothing new was typed — e.g.
+    // the file was reopened from the stale list mid-save — so the server's
+    // copy replaces it.
+    const name = active, text = draft, before = original;
+    try { await api.writeProjectFile(project.id, name, text); await loadFiles(undefined, { name, text, before }); }
     catch (e) { dialogs.alert({ title: "Save failed", message: e instanceof Error ? e.message : "unknown error" }); }
     finally { setBusy(""); }
   };
@@ -1967,7 +1978,7 @@ export function ProjectEditor({ project, composeAvailable, deployed, stack, onCl
             <div className="text-xs text-muted font-mono">{project.slug}</div>
           </div>
           <div className="flex items-center gap-1 ml-auto">
-            <button className="btn-ghost px-2 h-8" title="Save as preset" onClick={() => setSaveTpl(true)}><LayoutTemplate className="h-4 w-4" /></button>
+            <button className="btn-ghost px-2 h-8 disabled:opacity-40" {...gated(presetBlocked, "projects", "Save as preset")} onClick={() => setSaveTpl(true)}><LayoutTemplate className="h-4 w-4" /></button>
             <button className="btn-ghost px-2 h-8" title="Secrets" onClick={() => setShowSecrets(true)}><Lock className="h-4 w-4" /></button>
             <a className="btn-ghost px-2 h-8" title="Download project as .zip" href={api.projectDownloadUrl(project.id)}><Download className="h-4 w-4" /></a>
             <button className="btn-ghost px-3 h-8 text-sm disabled:opacity-40" disabled={!composeAvailable || busy === "preview"} onClick={showPreview} title="See what a deploy would change before running it">

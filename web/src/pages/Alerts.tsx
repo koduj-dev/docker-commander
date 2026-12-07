@@ -14,7 +14,7 @@ import { useDialogs } from "../components/Dialog";
 import { useAlertPulse } from "../lib/alertStream";
 import { getPref, setPref } from "../lib/prefs";
 import { errorMessage } from "../lib/errors";
-import { InstanceWideNotice, instanceWideReason, useInstanceWideBlocked } from "../components/InstanceWide";
+import { InstanceWideNotice, gated, instanceWideReason, useInstanceWideBlocked } from "../components/InstanceWide";
 import { useLatestRequest } from "../lib/latestRequest";
 
 // Metric names understood by a resource rule. "cpu" is Docker's own
@@ -188,7 +188,11 @@ function Feed({ onAckAllReady }: { onAckAllReady: (fn: (() => void) | null) => v
       }))
     )
       return;
-    await api.ackAllAlerts({ severity, kind, hideRepeats, container, rule, q, host: host === "" ? undefined : Number(host) });
+    try {
+      await api.ackAllAlerts({ severity, kind, hideRepeats, container, rule, q, host: host === "" ? undefined : Number(host) });
+    } catch (e) {
+      await dialogs.alert({ title: "Could not acknowledge the alerts", message: errorMessage(e) });
+    }
     load();
   };
   // Hand the action to the page header, and take it back on unmount so it can't
@@ -728,14 +732,14 @@ export function Rules() {
                   <td className="px-4 py-2.5"><span className={clsx("text-xs px-2 py-0.5 rounded-md capitalize", sevBadge[r.severity])}>{r.severity}</span></td>
                   <td className="px-4 py-2.5 font-mono text-[11px] text-muted max-w-[220px] truncate">{r.config}</td>
                   <td className="px-4 py-2.5 text-center">
-                    <button onClick={() => toggle(r)} className={clsx("relative w-9 h-5 rounded-full transition-colors", r.enabled ? "bg-accent" : "bg-border")}>
+                    <button {...gated(blocked, "alerts", r.enabled ? "Disable" : "Enable")} onClick={() => toggle(r)} className={clsx("relative w-9 h-5 rounded-full transition-colors disabled:opacity-40", r.enabled ? "bg-accent" : "bg-border")}>
                       <span className={clsx("absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all", r.enabled ? "left-4" : "left-0.5")} />
                     </button>
                   </td>
                   <td className="px-4 py-2.5 text-right">
                     <div className="flex items-center justify-end gap-1">
-                      <button className="btn-ghost px-2 py-1" title="Edit" onClick={() => { setShowForm(false); setEditing(r); }}><Pencil className="h-4 w-4" /></button>
-                      <button className="btn-ghost px-2 py-1 text-danger" title="Delete" onClick={() => del(r)}><Trash2 className="h-4 w-4" /></button>
+                      <button className="btn-ghost px-2 py-1 disabled:opacity-40" {...gated(blocked, "alerts", "Edit")} onClick={() => { setShowForm(false); setEditing(r); }}><Pencil className="h-4 w-4" /></button>
+                      <button className="btn-ghost px-2 py-1 text-danger disabled:opacity-40" {...gated(blocked, "alerts", "Delete")} onClick={() => del(r)}><Trash2 className="h-4 w-4" /></button>
                     </div>
                   </td>
                 </tr>

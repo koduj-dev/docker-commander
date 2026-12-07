@@ -27,3 +27,11 @@ export function InstanceWideNotice({ section }: { section: string }) {
     </div>
   );
 }
+
+// gated is the props of a control that changes an instance-wide record: the
+// same button, disabled with the reason as its tooltip when access is known to
+// fall short. Disabled rather than hidden, so the page looks the same for
+// everyone and says why a control can't be used.
+export function gated(blocked: boolean, section: string, title?: string): { disabled: boolean; title?: string; "aria-disabled"?: boolean } {
+  return blocked ? { disabled: true, title: instanceWideReason(section), "aria-disabled": true } : { disabled: false, title };
+}

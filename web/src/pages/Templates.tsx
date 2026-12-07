@@ -11,7 +11,7 @@ import { Tabs } from "../components/Tabs";
 import { useDialogs } from "../components/Dialog";
 import { buildTree, TreeItem } from "../components/FileTree";
 import { bytes as fmtBytes } from "../lib/format";
-import { InstanceWideNotice, instanceWideReason, useInstanceWideBlocked } from "../components/InstanceWide";
+import { InstanceWideNotice, gated, instanceWideReason, useInstanceWideBlocked } from "../components/InstanceWide";
 // CodeMirror is heavy — load it only when an editor/viewer actually opens.
 const CodeEditor = lazy(() => import("../components/CodeEditor").then((m) => ({ default: m.CodeEditor })));
 
@@ -116,13 +116,13 @@ export function Templates() {
                     {!!t.variables?.length && <div className="text-[11px] text-muted mt-0.5">{t.variables.length} variable{t.variables.length > 1 ? "s" : ""}</div>}
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
-                    <button className="btn-ghost px-2 py-1" title={t.deletable ? "Edit files" : "View files"} onClick={() => setOpenTpl(t)}>
-                      {t.deletable ? <FileText className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    <button className="btn-ghost px-2 py-1" title={t.deletable && !blocked ? "Edit files" : "View files"} onClick={() => setOpenTpl(t)}>
+                      {t.deletable && !blocked ? <FileText className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                     </button>
-                    <button className="btn-ghost px-2 py-1" title="Duplicate into an editable copy" onClick={() => duplicateTpl(t)}><Copy className="h-4 w-4" /></button>
-                    {t.deletable && <button className="btn-ghost px-2 py-1" title="Rename" onClick={() => setRenameTpl(t)}><Pencil className="h-4 w-4" /></button>}
+                    <button className="btn-ghost px-2 py-1 disabled:opacity-40" {...gated(blocked, "projects", "Duplicate into an editable copy")} onClick={() => duplicateTpl(t)}><Copy className="h-4 w-4" /></button>
+                    {t.deletable && <button className="btn-ghost px-2 py-1 disabled:opacity-40" {...gated(blocked, "projects", "Rename")} onClick={() => setRenameTpl(t)}><Pencil className="h-4 w-4" /></button>}
                     {t.deletable && <a className="btn-ghost px-2 py-1" title="Download as .zip" href={api.templateDownloadUrl(t.id)}><Download className="h-4 w-4" /></a>}
-                    {t.deletable && <button className="btn-ghost px-2 py-1 text-danger" title="Delete" onClick={() => deleteTpl(t)}><Trash2 className="h-4 w-4" /></button>}
+                    {t.deletable && <button className="btn-ghost px-2 py-1 text-danger disabled:opacity-40" {...gated(blocked, "projects", "Delete")} onClick={() => deleteTpl(t)}><Trash2 className="h-4 w-4" /></button>}
                   </div>
                 </div>
               ))}
@@ -141,11 +141,11 @@ export function Templates() {
                   <div className="text-[11px] text-muted mt-0.5 font-mono">service: {b.service}</div>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
-                  <button className="btn-ghost px-2 py-1" title={b.deletable ? "Edit" : "View"} onClick={() => setOpenBlock(b)}>
-                    {b.deletable ? <Pencil className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  <button className="btn-ghost px-2 py-1" title={b.deletable && !blocked ? "Edit" : "View"} onClick={() => setOpenBlock(b)}>
+                    {b.deletable && !blocked ? <Pencil className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                   </button>
-                  <button className="btn-ghost px-2 py-1" title="Duplicate into an editable copy" onClick={() => duplicateBlock(b)}><Copy className="h-4 w-4" /></button>
-                  {b.deletable && <button className="btn-ghost px-2 py-1 text-danger" title="Delete" onClick={() => deleteBlock(b)}><Trash2 className="h-4 w-4" /></button>}
+                  <button className="btn-ghost px-2 py-1 disabled:opacity-40" {...gated(blocked, "projects", "Duplicate into an editable copy")} onClick={() => duplicateBlock(b)}><Copy className="h-4 w-4" /></button>
+                  {b.deletable && <button className="btn-ghost px-2 py-1 text-danger disabled:opacity-40" {...gated(blocked, "projects", "Delete")} onClick={() => deleteBlock(b)}><Trash2 className="h-4 w-4" /></button>}
                 </div>
               </div>
             ))}
@@ -167,11 +167,11 @@ export function Templates() {
                   <div className="text-xs text-muted truncate">{f.description || "—"}</div>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
-                  <button className="btn-ghost px-2 py-1" title={f.deletable ? "Edit" : "View"} onClick={() => setOpenFrag(f)}>
-                    {f.deletable ? <Pencil className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  <button className="btn-ghost px-2 py-1" title={f.deletable && !blocked ? "Edit" : "View"} onClick={() => setOpenFrag(f)}>
+                    {f.deletable && !blocked ? <Pencil className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                   </button>
-                  <button className="btn-ghost px-2 py-1" title="Duplicate into an editable copy" onClick={() => duplicateFrag(f)}><Copy className="h-4 w-4" /></button>
-                  {f.deletable && <button className="btn-ghost px-2 py-1 text-danger" title="Delete" onClick={() => deleteFrag(f)}><Trash2 className="h-4 w-4" /></button>}
+                  <button className="btn-ghost px-2 py-1 disabled:opacity-40" {...gated(blocked, "projects", "Duplicate into an editable copy")} onClick={() => duplicateFrag(f)}><Copy className="h-4 w-4" /></button>
+                  {f.deletable && <button className="btn-ghost px-2 py-1 text-danger disabled:opacity-40" {...gated(blocked, "projects", "Delete")} onClick={() => deleteFrag(f)}><Trash2 className="h-4 w-4" /></button>}
                 </div>
               </div>
             ))}
@@ -181,19 +181,21 @@ export function Templates() {
         )}
       </div>
 
-      {openTpl && <TemplateFilesModal template={openTpl} onClose={() => setOpenTpl(null)} />}
+      {openTpl && <TemplateFilesModal template={openTpl} viewOnly={blocked} onClose={() => setOpenTpl(null)} />}
       {renameTpl && <RenameTemplateModal template={renameTpl} onClose={() => setRenameTpl(null)} onSaved={() => { setRenameTpl(null); load(); }} />}
-      {openBlock && <BlockModal block={openBlock} onClose={() => setOpenBlock(null)} onSaved={() => { setOpenBlock(null); load(); }} />}
-      {openFrag && <FragmentModal fragment={openFrag} onClose={() => setOpenFrag(null)} onSaved={() => { setOpenFrag(null); load(); }} />}
+      {openBlock && <BlockModal block={openBlock} viewOnly={blocked} onClose={() => setOpenBlock(null)} onSaved={() => { setOpenBlock(null); load(); }} />}
+      {openFrag && <FragmentModal fragment={openFrag} viewOnly={blocked} onClose={() => setOpenFrag(null)} onSaved={() => { setOpenFrag(null); load(); }} />}
     </>
   );
 }
 
 // FragmentModal creates, edits or views a shared definition. Built-in fragments
 // open read-only; user fragments are editable; "new" starts blank.
-function FragmentModal({ fragment, onClose, onSaved }: { fragment: ComposeFragmentMeta | "new"; onClose: () => void; onSaved: () => void }) {
+// viewOnly opens a user fragment read-only too: the account can't change
+// records that apply to every host (see InstanceWide).
+function FragmentModal({ fragment, viewOnly = false, onClose, onSaved }: { fragment: ComposeFragmentMeta | "new"; viewOnly?: boolean; onClose: () => void; onSaved: () => void }) {
   const isNew = fragment === "new";
-  const readOnly = !isNew && fragment.source !== "user";
+  const readOnly = !isNew && (fragment.source !== "user" || viewOnly);
   const [name, setName] = useState(isNew ? "" : fragment.name);
   const [description, setDescription] = useState(isNew ? "" : fragment.description);
   const [content, setContent] = useState("");
@@ -293,9 +295,9 @@ function RenameTemplateModal({ template, onClose, onSaved }: { template: Project
 
 // BlockModal creates, edits or views a service block. Built-in blocks open
 // read-only; user blocks are editable; "new" starts a blank block.
-function BlockModal({ block, onClose, onSaved }: { block: ServiceBlockMeta | "new"; onClose: () => void; onSaved: () => void }) {
+function BlockModal({ block, viewOnly = false, onClose, onSaved }: { block: ServiceBlockMeta | "new"; viewOnly?: boolean; onClose: () => void; onSaved: () => void }) {
   const isNew = block === "new";
-  const readOnly = !isNew && block.source !== "user";
+  const readOnly = !isNew && (block.source !== "user" || viewOnly);
   const [name, setName] = useState(isNew ? "" : block.name);
   const [service, setService] = useState("");
   const [description, setDescription] = useState(isNew ? "" : block.description);
@@ -377,8 +379,8 @@ function downloadText(name: string, content: string) {
 // are editable (save/add/delete/upload); built-ins open read-only. It reuses the
 // project editor's file tree but has no compose/deploy tooling — a preset is just
 // a snapshot, validated when a project is created from it.
-function TemplateFilesModal({ template, onClose }: { template: ProjectTemplateMeta; onClose: () => void }) {
-  const readOnly = template.source !== "user";
+export function TemplateFilesModal({ template, viewOnly = false, onClose }: { template: ProjectTemplateMeta; viewOnly?: boolean; onClose: () => void }) {
+  const readOnly = template.source !== "user" || viewOnly;
   const [files, setFiles] = useState<ProjectFile[] | null>(null);
   const [active, setActive] = useState("");
   const [draft, setDraft] = useState("");
@@ -392,7 +394,7 @@ function TemplateFilesModal({ template, onClose }: { template: ProjectTemplateMe
 
   // afterSave: see ProjectEditor's loadFiles — a reload after a save keeps
   // text typed while the save was in flight (#398).
-  const loadFiles = useCallback((select?: string, afterSave?: { name: string; text: string }) => {
+  const loadFiles = useCallback((select?: string, afterSave?: { name: string; text: string; before: string }) => {
     const p = readOnly
       ? api.projectTemplate(template.id).then((d) => d.files.map((f): ProjectFile => ({ name: f.path, content: f.content, size: f.content.length, isDir: false })))
       : api.templateFiles(template.id);
@@ -403,7 +405,7 @@ function TemplateFilesModal({ template, onClose }: { template: ProjectTemplateMe
         const pick = fs.find((f) => !f.isDir && f.name === want) ?? fs.find((f) => f.name === "compose.yml") ?? fs.find((f) => !f.isDir);
         if (pick) {
           if (!afterSave) setDraft(pick.content ?? "");
-          else setDraft((prev) => (pick.name === afterSave.name && prev === afterSave.text ? pick.content ?? "" : prev));
+          else setDraft((prev) => (pick.name === afterSave.name && (prev === afterSave.text || prev === afterSave.before) ? pick.content ?? "" : prev));
         }
         return pick?.name ?? "";
       });
@@ -432,8 +434,12 @@ function TemplateFilesModal({ template, onClose }: { template: ProjectTemplateMe
 
   const save = async () => {
     setBusy("save");
-    const name = active, text = draft;
-    try { await api.writeTemplateFile(template.id, name, text); await loadFiles(undefined, { name, text }); }
+    // before: the file as the editor had it from the server when the save
+    // started. Showing that after the save means nothing new was typed — e.g.
+    // the file was reopened from the stale list mid-save — so the server's
+    // copy replaces it.
+    const name = active, text = draft, before = original;
+    try { await api.writeTemplateFile(template.id, name, text); await loadFiles(undefined, { name, text, before }); }
     catch (e) { dialogs.alert({ title: "Save failed", message: e instanceof Error ? e.message : "unknown error" }); }
     finally { setBusy(""); }
   };

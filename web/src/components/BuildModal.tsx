@@ -3,6 +3,7 @@ import { Hammer, X, Loader2, CheckCircle2 } from "lucide-react";
 import clsx from "clsx";
 import { getHostId } from "../lib/host";
 import { withBase } from "../lib/base";
+import { noteResponse, requestStarted } from "../lib/unauthorized";
 
 // BuildModal uploads a tar build context and streams the daemon's build output
 // (newline-delimited JSON) live into a log pane.
@@ -41,12 +42,23 @@ export function BuildModal({ onClose, onDone }: { onClose: () => void; onDone: (
     if (h != null) params.set("host", String(h));
 
     try {
-      const res = await fetch(withBase(`/api/images/build?${params.toString()}`), {
+      const path = `/api/images/build?${params.toString()}`;
+      const started = requestStarted();
+      const res = await fetch(withBase(path), {
         method: "POST",
         headers: { "Content-Type": "application/x-tar" },
         credentials: "same-origin",
         body: file,
       });
+      // Streamed, so it can't go through api.ts; a lost session must still
+      // send the app to the sign-in screen (#394).
+      noteResponse(path, res.status, started);
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        let msg = res.statusText || `HTTP ${res.status}`;
+        try { msg = JSON.parse(text).error || msg; } catch { if (text.trim()) msg = text.trim(); }
+        setError(msg); setPhase("error"); return;
+      }
       if (!res.body) { setError("no response stream"); setPhase("error"); return; }
       const reader = res.body.getReader();
       const dec = new TextDecoder();

@@ -3,6 +3,7 @@ import { api } from "../lib/api";
 import { loadPrefs } from "../lib/prefs";
 import { clearUserState } from "../lib/session";
 import { setUnauthorizedHandler } from "../lib/unauthorized";
+import { stopLive } from "../lib/live";
 import type { User } from "../lib/types";
 
 interface AuthState {
@@ -63,6 +64,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!userRef.current) return;
       userRef.current = null;
       clearUserState();
+      stopLive();
       setSessionEnded(true);
       setUserState(null);
     });
@@ -72,6 +74,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const logout = async () => {
     await api.logout();
     clearUserState();
+    stopLive();
     setUser(null);
     setSessionEnded(false);
   };

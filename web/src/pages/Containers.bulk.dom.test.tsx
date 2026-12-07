@@ -343,3 +343,16 @@ describe("bulk pull", () => {
     expect(container.textContent).not.toContain("closed before finishing");
   });
 });
+
+// #391: a bulk request that failed outright (403, 5xx) just stopped the spinner.
+describe("a failed bulk request", () => {
+  it("says so with the server's reason", async () => {
+    bulkContainerAction.mockRejectedValue(new Error("read-only on this host"));
+    await renderTable();
+    await act(async () => checkbox("Select all containers").click());
+    await act(async () => button("Restart").click());
+    await act(async () => dialogButton("Restart")!.click());
+    expect(dialogText()).toContain("Restart failed");
+    expect(dialogText()).toContain("read-only on this host");
+  });
+});

@@ -1,4 +1,5 @@
-import { createContext, useContext, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { useAuth } from "../auth/AuthContext";
 import { AlertTriangle, X } from "lucide-react";
 
 type ConfirmOpts = { title: string; message?: ReactNode; confirmLabel?: string; cancelLabel?: string; danger?: boolean };
@@ -45,6 +46,20 @@ export function DialogProvider({ children }: { children: ReactNode }) {
     if (prev) dismiss(prev);
     setPendingState(next);
   };
+
+  // A dialog left open when the session ends (or on sign-out) would sit over
+  // the sign-in screen, acting on a session that is gone (#394): dismiss it.
+  // Tolerates a missing AuthProvider (tests render dialogs on their own).
+  const user = useAuth()?.user ?? null;
+  useEffect(() => {
+    if (user) return;
+    const p = current.current;
+    if (!p) return;
+    current.current = null;
+    setPendingState(null);
+    dismiss(p);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user]);
 
   const api: DialogApi = {
     confirm: (opts) => new Promise((resolve) => open({ kind: "confirm", opts, resolve })),

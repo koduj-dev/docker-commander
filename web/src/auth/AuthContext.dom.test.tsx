@@ -7,6 +7,9 @@ import { alertPulseSnapshot, pollAlertsOnce, resetAlertStream } from "../lib/ale
 import { noteResponse } from "../lib/unauthorized";
 import * as session from "../lib/session";
 
+const stopLive = vi.hoisted(() => vi.fn());
+vi.mock("../lib/live", () => ({ stopLive }));
+
 // The wiring test for logout.
 //
 // session.test.ts proves clearUserState() empties the per-user caches; what it
@@ -134,5 +137,20 @@ describe("a session ended by the server", () => {
     expect(current.sessionEnded).toBe(true);
     await act(async () => current.setUser({ id: 1, username: "alice", role: "user" } as never));
     expect(current.sessionEnded).toBe(false);
+  });
+});
+
+// #394: the live socket's reconnect loop must end with the session.
+describe("the live socket", () => {
+  it("is stopped when the server ends the session", async () => {
+    stopLive.mockClear();
+    await act(async () => noteResponse("/api/containers", 401));
+    expect(stopLive).toHaveBeenCalledTimes(1);
+  });
+
+  it("is stopped on sign-out", async () => {
+    stopLive.mockClear();
+    await act(async () => { await logout(); });
+    expect(stopLive).toHaveBeenCalledTimes(1);
   });
 });

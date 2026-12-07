@@ -1,8 +1,28 @@
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { hostIdOrZero } from "../lib/host";
-import type { EffectiveGrant, MyAccess, User } from "../lib/types";
+import type { EffectiveGrant, Host, MyAccess, User } from "../lib/types";
 import { useAuth } from "./AuthContext";
+
+// localHostIds are the ids of the local daemon's host row(s). The server
+// normalises those to 0 (Store.NormalizeHostID), but the host switcher stores
+// the row id, which is >= 1: without this, switching back to the local host
+// read as a remote host the grant doesn't list.
+export function localHostIds(hosts: Pick<Host, "id" | "kind">[]): number[] {
+  return hosts.filter((h) => h.kind === "local").map((h) => h.id);
+}
+
+// normalizeHostId maps the local host's row id to 0, like the server does.
+export function normalizeHostId(hostId: number, localIds: number[]): number {
+  return localIds.includes(hostId) ? 0 : hostId;
+}
+
+// remoteWriteHosts are the hosts beyond the local daemon a grant writes on:
+// writeHosts without any local row id (the local daemon is always writable
+// and counted on its own).
+export function remoteWriteHosts(g: EffectiveGrant, localIds: number[]): number[] {
+  return (g.writeHosts ?? []).filter((id) => id !== 0 && !localIds.includes(id));
+}
 
 // grantWritesHost mirrors the server's Grant.CanWriteHost: write applies on
 // every host the grant reaches (writeAllHosts) or only on writeHosts — and
@@ -31,9 +51,10 @@ function grantsFor(user: Who, access: MyAccess | null, section: string): Effecti
 // need write, and a download link the server refuses opens a bare 403 page
 // instead of a file. Unknown access counts as no: the control appears once it is
 // known, rather than appearing and failing.
-export function canWrite(user: Who, access: MyAccess | null, section: string, hostId: number = hostIdOrZero()): boolean {
+export function canWrite(user: Who, access: MyAccess | null, section: string, hostId: number = hostIdOrZero(), localIds: number[] = []): boolean {
   if (user?.role === "admin") return true;
-  return (grantsFor(user, access, section) ?? []).some((g) => grantWritesHost(g, hostId));
+  const h = normalizeHostId(hostId, localIds);
+  return (grantsFor(user, access, section) ?? []).some((g) => grantWritesHost(g, h));
 }
 
 // canWriteAllHosts says whether the account may change a record that has no
@@ -51,8 +72,10 @@ export function canWriteAllHosts(user: Who, access: MyAccess | null, section: st
   return !!gs && gs.some((g) => g.write && !!g.writeAllHosts);
 }
 
-// One fetch per account: every download button on a page asks.
-let cache: { userId: number; access: Promise<MyAccess> } | null = null;
+// One fetch per account: every download button on a page asks. The host list
+// comes with it, for the local host's row id (see localHostIds).
+type Loaded = { access: MyAccess; localIds: number[] };
+let cache: { userId: number; access: Promise<Loaded> } | null = null;
 
 // resetAccessCache forgets the account's access, at logout (clearUserState).
 export function resetAccessCache(): void {
@@ -61,16 +84,20 @@ export function resetAccessCache(): void {
 
 // useMyAccess is the signed-in account's access, fetched once per account;
 // null until it is known (and always null for an admin, who needs none).
-function useMyAccess(): MyAccess | null {
-  const { user } = useAuth();
-  const [access, setAccess] = useState<MyAccess | null>(null);
+function useMyAccess(): Loaded | null {
+  // Tolerates a missing provider (embedded components in tests): no user.
+  const user = useAuth()?.user ?? null;
+  const [access, setAccess] = useState<Loaded | null>(null);
   const userId = user?.id;
   const admin = user?.role === "admin";
 
   useEffect(() => {
     if (userId == null || admin) return;
     if (!cache || cache.userId !== userId) {
-      const access = api.myAccess();
+      // A host list that can't be read only loses the local-row mapping; the
+      // access itself is what decides.
+      const access = Promise.all([api.myAccess(), api.hosts().catch(() => [] as Host[])])
+        .then(([a, hosts]) => ({ access: a, localIds: localHostIds(hosts) }));
       cache = { userId, access };
       // A failed fetch is not cached, or one network blip would hide the
       // buttons until the next sign-in.
@@ -90,26 +117,30 @@ function useMyAccess(): MyAccess | null {
 
 // useCanWrite: canWrite on the host being viewed.
 export function useCanWrite(section: string): boolean {
-  const { user } = useAuth();
-  return canWrite(user, useMyAccess(), section);
+  // Tolerates a missing provider (embedded components in tests): no user.
+  const user = useAuth()?.user ?? null;
+  const loaded = useMyAccess();
+  return canWrite(user, loaded?.access ?? null, section, hostIdOrZero(), loaded?.localIds);
 }
 
 // useCanWriteAllHosts: canWriteAllHosts for the signed-in account. Pages use it
 // to disable the "New …" action of an instance-wide record and say why, only
 // once access is known to be missing (null means not known yet).
 export function useCanWriteAllHosts(section: string): boolean | null {
-  const { user } = useAuth();
-  return canWriteAllHosts(user, useMyAccess(), section);
+  // Tolerates a missing provider (embedded components in tests): no user.
+  const user = useAuth()?.user ?? null;
+  return canWriteAllHosts(user, useMyAccess()?.access ?? null, section);
 }
 
 // useCanWriteOn: canWrite on a given host, or null while access is unknown —
 // for warning BEFORE a submit the server would refuse, without warning while
 // the answer is still loading.
 export function useCanWriteOn(section: string, hostId: number): boolean | null {
-  const { user } = useAuth();
-  const access = useMyAccess();
+  // Tolerates a missing provider (embedded components in tests): no user.
+  const user = useAuth()?.user ?? null;
+  const loaded = useMyAccess();
   if (!user) return false;
   if (user.role === "admin") return true;
-  if (!access && !user.readOnly) return null;
-  return canWrite(user, access, section, hostId);
+  if (!loaded && !user.readOnly) return null;
+  return canWrite(user, loaded?.access ?? null, section, hostId, loaded?.localIds);
 }

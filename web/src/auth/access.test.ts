@@ -3,7 +3,7 @@ import type { MyAccess } from "../lib/types";
 
 vi.mock("../lib/api", () => ({ api: {} }));
 vi.mock("./AuthContext", () => ({ useAuth: () => ({ user: null }) }));
-const { canWrite, canWriteAllHosts, grantWritesHost } = await import("./access");
+const { canWrite, canWriteAllHosts, grantWritesHost, localHostIds, remoteWriteHosts } = await import("./access");
 
 const user = { role: "user", readOnly: false };
 const access = (grants: { section: string; write: boolean }[], readOnly = false): MyAccess =>
@@ -84,5 +84,26 @@ describe("canWriteAllHosts", () => {
 
   it("is unknown (null) until access has loaded, so nothing is disabled early", () => {
     expect(canWriteAllHosts(user, null, "registries")).toBeNull();
+  });
+});
+
+// The host switcher stores the local host's ROW id (>= 1); the server treats it
+// as 0. A staging-only writer who switched back to local lost the download
+// buttons because that id wasn't in writeHosts.
+describe("the local host by its row id", () => {
+  const local = localHostIds([{ id: 1, kind: "local" }, { id: 2, kind: "tcp" }, { id: 3, kind: "ssh" }]);
+  const a = scoped([{ section: "containers", write: true, writeAllHosts: false, writeHosts: [2] }]);
+
+  it("finds the local rows", () => {
+    expect(local).toEqual([1]);
+  });
+
+  it("counts as the local daemon, where any write applies", () => {
+    expect(canWrite(user, a, "containers", 1, local)).toBe(true);
+    expect(canWrite(user, a, "containers", 3, local)).toBe(false);
+  });
+
+  it("is not one more host in the reach count", () => {
+    expect(remoteWriteHosts({ section: "x", write: true, from: [], writeHosts: [1, 2] }, local)).toEqual([2]);
   });
 });

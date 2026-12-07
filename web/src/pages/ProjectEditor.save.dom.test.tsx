@@ -47,7 +47,15 @@ const project = {
   lastDeployedProfiles: [],
 } as unknown as Project;
 
-const file = (content: string): ProjectFile => ({ name: "compose.yml", content, size: content.length, isDir: false } as ProjectFile);
+const file = (content: string, name = "compose.yml"): ProjectFile => ({ name, content, size: content.length, isDir: false } as ProjectFile);
+
+// openFile clicks a file in the tree; a "discard?" confirm is accepted.
+async function openFile(name: string) {
+  const row = [...container.querySelectorAll("div.cursor-pointer")].find((d) => d.textContent?.trim().startsWith(name)) as HTMLElement;
+  await act(async () => row.click());
+  const discard = [...container.querySelectorAll("form button")].find((b) => b.textContent?.trim() === "Discard") as HTMLButtonElement | undefined;
+  if (discard) await act(async () => discard.click());
+}
 
 let container: HTMLDivElement;
 let root: Root;
@@ -117,6 +125,42 @@ describe("ProjectEditor save race (#398)", () => {
     await act(async () => {});
     expect(editor().value).toBe("v2\n");
     expect(buttonText("Save")!.disabled).toBe(true); // clean
+  });
+});
+
+describe("ProjectEditor save race: switching files mid-save (#398)", () => {
+  it("takes the saved copy when the file was reopened from the stale list during the save", async () => {
+    projectFiles.mockResolvedValue([file("T0\n"), file("b\n", "b.txt")]);
+    await render();
+    let finishWrite: () => void = () => {};
+    writeProjectFile.mockReturnValue(new Promise<void>((res) => { finishWrite = res; }));
+    await act(async () => type("T1\n"));
+    await act(async () => buttonText("Save")!.click());
+    await openFile("b.txt");          // away, discarding nothing new
+    await openFile("compose.yml");    // back: the stale list still says T0
+    expect(editor().value).toBe("T0\n");
+    projectFiles.mockResolvedValue([file("T1\n"), file("b\n", "b.txt")]);
+    await act(async () => finishWrite());
+    await act(async () => {});
+    expect(editor().value).toBe("T1\n");
+    expect(buttonText("Save")!.disabled).toBe(true); // not dirty: the server has T1
+  });
+
+  it("leaves the file opened during the save open, with its text", async () => {
+    projectFiles.mockResolvedValue([file("T0\n"), file("b\n", "b.txt")]);
+    await render();
+    let finishWrite: () => void = () => {};
+    writeProjectFile.mockReturnValue(new Promise<void>((res) => { finishWrite = res; }));
+    await act(async () => type("T1\n"));
+    await act(async () => buttonText("Save")!.click());
+    await openFile("b.txt");
+    await act(async () => type("b edited\n"));
+    projectFiles.mockResolvedValue([file("T1\n"), file("b\n", "b.txt")]);
+    await act(async () => finishWrite());
+    await act(async () => {});
+    expect(editor().value).toBe("b edited\n");
+    const active = container.querySelector("div.cursor-pointer.bg-accent\\/15");
+    expect(active?.textContent).toContain("b.txt");
   });
 });
 
