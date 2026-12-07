@@ -17,6 +17,7 @@ import { resetAccessCache } from "../auth/access";
 // hosts; and enabled for one that writes everywhere.
 
 const myAccess = vi.hoisted(() => vi.fn());
+const updateAlertRule = vi.hoisted(() => vi.fn());
 
 vi.mock("../lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/api")>();
@@ -29,13 +30,21 @@ vi.mock("../lib/api", async (importOriginal) => {
       parseRules: () => Promise.resolve([{ id: 1, name: "nginx", pattern: "(?<ip>\\S+)" }]),
       projectTemplates: () => Promise.resolve([{ id: "7", name: "mine", description: "", source: "user", deletable: true }]),
       serviceBlocks: () => Promise.resolve([{ id: "8", name: "redis", description: "", service: "redis", source: "user", deletable: true }]),
-      composeFragments: () => Promise.resolve([]),
+      composeFragments: () => Promise.resolve([{ id: "9", name: "pgcommon", description: "", content: "x-pg: &pg\n  restart: \"no\"\n", source: "user", deletable: true }]),
+      serviceBlock: () => Promise.resolve({ id: "8", name: "redis", description: "", service: "redis", source: "user", deletable: true, yaml: "  redis:\n    image: redis\n", volumes: [] }),
+      composeFragment: () => Promise.resolve({ id: "9", name: "pgcommon", description: "", source: "user", deletable: true, content: "x-pg: &pg\n" }),
+      projectTemplate: () => Promise.resolve({ id: "7", name: "mine", files: [{ path: "compose.yml", content: "services: {}\n" }] }),
+      templateFiles: () => Promise.resolve([{ name: "compose.yml", content: "services: {}\n", size: 13, isDir: false }]),
       alertRules: () => Promise.resolve([{ id: 3, name: "cpu", type: "resource", enabled: true, severity: "warning", metric: "cpu", threshold: 90, durationSec: 60, cooldownSec: 300, webhookIds: [] }]),
       webhooks: () => Promise.resolve([]),
+      updateAlertRule,
       registries: () => Promise.resolve([{ id: 1, name: "ghcr", address: "ghcr.io", username: "bot" }]),
     },
   };
 });
+vi.mock("./CodeEditor", () => ({
+  CodeEditor: ({ value }: { value: string }) => <textarea data-testid="editor" value={value} readOnly />,
+}));
 vi.mock("../auth/AuthContext", () => ({ useAuth: () => ({ user: { id: 9, username: "u", role: "user", readOnly: false } }) }));
 
 const SECTIONS = ["logs", "projects", "alerts", "registries"];
@@ -132,21 +141,114 @@ describe("Templates", () => {
   });
 });
 
+const tabTo = async (label: string) => {
+  const tab = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes(label))!;
+  await act(async () => tab.click());
+};
+const cardOf = (name: string) => [...container.querySelectorAll(".card")].find((c) => c.textContent?.includes(name))!;
+const saveButtons = () => [...container.querySelectorAll("button")].filter((b) => /^\s*Save\b/.test(b.textContent ?? ""));
+
+// The read-only modals: a host-scoped writer may open a user record to look,
+// but nothing in it may be saved.
+describe("Templates: opening a user record without write on every host", () => {
+  it("opens a user preset read-only, saying why", async () => {
+    myAccess.mockResolvedValue(access(false));
+    await render(<Templates />);
+    await act(async () => (cardOf("mine").querySelector("button") as HTMLButtonElement).click());
+    await act(async () => {});
+    expect(container.textContent).toContain("Read-only: ");
+    expect(container.textContent).not.toContain("Read-only built-in preset");
+    expect(container.textContent).not.toContain("Editing template files");
+    expect((container.querySelector('[data-testid="editor"]') as HTMLTextAreaElement).value).toBe("services: {}\n");
+    expect(saveButtons()).toEqual([]);
+  });
+
+  it("opens a user service block read-only", async () => {
+    myAccess.mockResolvedValue(access(false));
+    await render(<Templates />);
+    await tabTo("Service blocks");
+    await act(async () => (cardOf("redis").querySelector("button") as HTMLButtonElement).click());
+    await act(async () => {});
+    expect(container.textContent).toContain("Service block");
+    expect(container.textContent).not.toContain("Edit service block");
+    expect(saveButtons()).toEqual([]);
+    expect(container.querySelector('.fixed [role="note"]')?.textContent).toContain("on every host");
+  });
+
+  it("titles a user definition View and opens it read-only", async () => {
+    myAccess.mockResolvedValue(access(false));
+    await render(<Templates />);
+    await tabTo("Shared definitions");
+    const open = cardOf("pgcommon").querySelector("button") as HTMLButtonElement;
+    expect(open.title).toBe("View");
+    await act(async () => open.click());
+    await act(async () => {});
+    expect(container.textContent).not.toContain("Edit shared definition");
+    expect(saveButtons()).toEqual([]);
+    expect(container.querySelector('.fixed [role="note"]')?.textContent).toContain("on every host");
+  });
+
+  it("a writer on every host gets Edit and Save on all three", async () => {
+    myAccess.mockResolvedValue(access(true));
+    await render(<Templates />);
+    await act(async () => (cardOf("mine").querySelector("button") as HTMLButtonElement).click());
+    await act(async () => {});
+    expect(container.textContent).toContain("Editing template files");
+    expect(saveButtons().length).toBe(1);
+    act(() => root.unmount());
+    root = createRoot(container);
+    await render(<Templates />);
+    await tabTo("Service blocks");
+    await act(async () => (cardOf("redis").querySelector("button") as HTMLButtonElement).click());
+    await act(async () => {});
+    expect(container.textContent).toContain("Edit service block");
+    expect(saveButtons().length).toBe(1);
+    act(() => root.unmount());
+    root = createRoot(container);
+    await render(<Templates />);
+    await tabTo("Shared definitions");
+    const open = cardOf("pgcommon").querySelector("button") as HTMLButtonElement;
+    expect(open.title).toBe("Edit");
+    await act(async () => open.click());
+    await act(async () => {});
+    expect(container.textContent).toContain("Edit shared definition");
+    expect(saveButtons().length).toBe(1);
+  });
+});
+
 describe("Alert rules", () => {
-  it("disables edit, toggle and delete of a rule", async () => {
+  it("disables toggle and delete, and opens a rule read-only", async () => {
     myAccess.mockResolvedValue(access(false));
     await render(<Rules />);
     const row = [...container.querySelectorAll("tr, .card")].find((r) => r.textContent?.includes("cpu") && r.querySelector('button[aria-disabled="true"]'));
     expect(row).toBeDefined();
     const buttons = [...row!.querySelectorAll("button")] as HTMLButtonElement[];
-    expect(buttons.length).toBeGreaterThanOrEqual(3);
-    expect(buttons.every(disabledWithReason)).toBe(true);
+    const view = buttons.find((b) => b.title === "View")!;
+    expect(view.disabled).toBe(false);
+    const others = buttons.filter((b) => b !== view);
+    expect(others.length).toBeGreaterThanOrEqual(2);
+    expect(others.every(disabledWithReason)).toBe(true);
+    await act(async () => view.click());
+    const form = container.querySelector("form")!;
+    const save = [...form.querySelectorAll("button")].find((b) => b.textContent?.includes("Save changes")) as HTMLButtonElement;
+    expect(disabledWithReason(save)).toBe(true);
+    expect((form.querySelector("input") as HTMLInputElement).closest("fieldset")!.disabled).toBe(true);
+    expect(form.querySelector('[role="note"]')?.textContent).toContain("on every host");
+    // Enter in a field submits a form even with its button disabled.
+    await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    expect(updateAlertRule).not.toHaveBeenCalled();
   });
 
-  it("leaves them enabled for a writer on every host", async () => {
+  it("leaves them enabled for a writer on every host, and Edit opens an editable rule", async () => {
     myAccess.mockResolvedValue(access(true));
     await render(<Rules />);
     expect(reasonButtons()).toEqual([]);
+    const edit = byTitle("Edit")[0];
+    await act(async () => edit.click());
+    const form = container.querySelector("form")!;
+    const save = [...form.querySelectorAll("button")].find((b) => b.textContent?.includes("Save changes")) as HTMLButtonElement;
+    expect(save.disabled).toBe(false);
+    expect(form.querySelector("fieldset")!.disabled).toBe(false);
   });
 });
 

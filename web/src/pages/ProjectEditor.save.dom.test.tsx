@@ -128,7 +128,53 @@ describe("ProjectEditor save race (#398)", () => {
   });
 });
 
+describe("ProjectEditor save race: a deliberate revert (#398)", () => {
+  it("keeps the original text typed back during the save, unsaved", async () => {
+    projectFiles.mockResolvedValue([file("T0\n")]);
+    await render();
+    let finishWrite: () => void = () => {};
+    writeProjectFile.mockReturnValue(new Promise<void>((res) => { finishWrite = res; }));
+    await act(async () => type("T1\n"));
+    await act(async () => buttonText("Save")!.click());
+    await act(async () => type("T0\n")); // changed their mind mid-save
+    projectFiles.mockResolvedValue([file("T1\n")]);
+    await act(async () => finishWrite());
+    await act(async () => {});
+    expect(editor().value).toBe("T0\n");
+    expect(buttonText("Save")!.disabled).toBe(false); // differs from the saved T1
+  });
+});
+
 describe("ProjectEditor save race: switching files mid-save (#398)", () => {
+  it("takes the saved copy when edits made during the save were discarded by switching away and back", async () => {
+    projectFiles.mockResolvedValue([file("T0\n"), file("b\n", "b.txt")]);
+    await render();
+    let finishWrite: () => void = () => {};
+    writeProjectFile.mockReturnValue(new Promise<void>((res) => { finishWrite = res; }));
+    await act(async () => type("T1\n"));
+    await act(async () => buttonText("Save")!.click());
+    await act(async () => type("T2\n"));   // typed during the save…
+    await openFile("b.txt");                // …then discarded
+    await openFile("compose.yml");          // the stale list says T0
+    projectFiles.mockResolvedValue([file("T1\n"), file("b\n", "b.txt")]);
+    await act(async () => finishWrite());
+    await act(async () => {});
+    expect(editor().value).toBe("T1\n");
+  });
+
+  it("shows the server's copy when nothing was typed during the save", async () => {
+    projectFiles.mockResolvedValue([file("T0\n")]);
+    await render();
+    let finishWrite: () => void = () => {};
+    writeProjectFile.mockReturnValue(new Promise<void>((res) => { finishWrite = res; }));
+    await act(async () => type("T1\n"));
+    await act(async () => buttonText("Save")!.click());
+    projectFiles.mockResolvedValue([file("T1 stored\n")]);
+    await act(async () => finishWrite());
+    await act(async () => {});
+    expect(editor().value).toBe("T1 stored\n");
+  });
+
   it("takes the saved copy when the file was reopened from the stale list during the save", async () => {
     projectFiles.mockResolvedValue([file("T0\n"), file("b\n", "b.txt")]);
     await render();

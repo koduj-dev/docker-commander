@@ -53,3 +53,26 @@ describe("stopLive / ensureLive", () => {
     expect(FakeSocket.all.length).toBe(2);
   });
 });
+
+// A real socket reports its close asynchronously. stopLive then a quick
+// ensureLive (sign out, sign straight back in) used to let the OLD socket's
+// late close schedule a reconnect, leaving two sockets.
+class AsyncCloseSocket extends FakeSocket {
+  close() {
+    this.readyState = 3;
+    setTimeout(() => this.onclose?.(), 0);
+  }
+}
+
+describe("a late close from a stopped socket", () => {
+  it("does not open a second socket next to the new one", async () => {
+    vi.stubGlobal("WebSocket", AsyncCloseSocket);
+    const { ensureLive, stopLive } = await import("./live");
+    ensureLive();
+    stopLive();
+    ensureLive();
+    expect(FakeSocket.all.length).toBe(2);
+    vi.advanceTimersByTime(10_000);
+    expect(FakeSocket.all.length).toBe(2);
+  });
+});

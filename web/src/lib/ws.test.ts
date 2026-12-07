@@ -106,3 +106,42 @@ describe("LiveSocket", () => {
     expect(FakeSocket.all[1].sent).toEqual([]);
   });
 });
+
+// A socket the client has let go of (close(), then connect() again — sign out
+// and straight back in) must not act for the client any more. A real socket
+// reports its close later; acting on it then scheduled a reconnect next to
+// the new socket.
+describe("LiveSocket: a socket it no longer owns", () => {
+  it("is detached by close()", () => {
+    const live = new LiveSocket();
+    live.connect();
+    const old = FakeSocket.all[0];
+    old.open();
+    live.close();
+    expect([old.onopen, old.onmessage, old.onclose, old.onerror]).toEqual([null, null, null, null]);
+  });
+
+  it("is ignored if an event of its was already on its way", () => {
+    const live = new LiveSocket();
+    const frames: unknown[] = [];
+    live.connect();
+    live.subscribeLogs("logs:a", "a", "300", (f) => frames.push(f));
+    const old = FakeSocket.all[0];
+    old.open();
+    // The events the browser had already queued for the old socket.
+    const { onopen, onmessage, onclose } = old;
+    live.close();
+    live.connect();
+    const current = FakeSocket.all[1];
+    current.open();
+    const sentBefore = current.sent.length;
+    onopen?.();
+    onmessage?.({ data: JSON.stringify({ subId: "logs:a", type: "line", data: "stale" }) });
+    onclose?.();
+    vi.advanceTimersByTime(60_000);
+    expect(FakeSocket.all.length).toBe(2); // no reconnect from the old close
+    expect(frames).toEqual([]);
+    expect(old.sent.length).toBe(1); // only its own first subscribe
+    expect(current.sent.length).toBe(sentBefore);
+  });
+});

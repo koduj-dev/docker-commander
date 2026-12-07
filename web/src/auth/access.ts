@@ -96,8 +96,19 @@ function useMyAccess(): Loaded | null {
     if (!cache || cache.userId !== userId) {
       // A host list that can't be read only loses the local-row mapping; the
       // access itself is what decides.
-      const access = Promise.all([api.myAccess(), api.hosts().catch(() => [] as Host[])])
-        .then(([a, hosts]) => ({ access: a, localIds: localHostIds(hosts) }));
+      let hostsFailed = false;
+      const hosts = api.hosts().catch((e) => {
+        // A 403 is an answer (no section shows hosts to this account) and may
+        // stay cached; anything else is a blip, and caching [] for it would
+        // read the local host's row as a remote one for the whole session.
+        if ((e as { status?: number } | null)?.status !== 403) hostsFailed = true;
+        return [] as Host[];
+      });
+      const access = Promise.all([api.myAccess(), hosts])
+        .then(([a, hs]) => ({ access: a, localIds: localHostIds(hs) }));
+      access.then(() => {
+        if (hostsFailed && cache?.access === access) cache = null;
+      }, () => {});
       cache = { userId, access };
       // A failed fetch is not cached, or one network blip would hide the
       // buttons until the next sign-in.

@@ -76,6 +76,41 @@ describe("TemplateFilesModal save race", () => {
     expect(editor().value).toBe("T1\nmore\n");
   });
 
+  it("keeps the original text typed back during the save", async () => {
+    const finish = pendingWrite();
+    await act(async () => type("T1\n"));
+    await act(async () => saveButton().click());
+    await act(async () => type("T0\n"));
+    templateFiles.mockResolvedValue([file("T1\n"), file("b\n", "b.txt")]);
+    await act(async () => finish());
+    await act(async () => {});
+    expect(editor().value).toBe("T0\n");
+  });
+
+  it("takes the saved copy when edits made during the save were discarded by switching away and back", async () => {
+    const finish = pendingWrite();
+    await act(async () => type("T1\n"));
+    await act(async () => saveButton().click());
+    await act(async () => type("T2\n"));   // typed during the save…
+    await openFile("b.txt");                // …then discarded
+    await openFile("compose.yml");          // the stale list says T0
+    templateFiles.mockResolvedValue([file("T1\n"), file("b\n", "b.txt")]);
+    await act(async () => finish());
+    await act(async () => {});
+    expect(editor().value).toBe("T1\n");
+  });
+
+  it("shows the server's copy when nothing was typed during the save", async () => {
+    const finish = pendingWrite();
+    await act(async () => type("T1\n"));
+    await act(async () => saveButton().click());
+    // What the server holds now — another tab's write, or its own rewrite.
+    templateFiles.mockResolvedValue([file("T1 stored\n"), file("b\n", "b.txt")]);
+    await act(async () => finish());
+    await act(async () => {});
+    expect(editor().value).toBe("T1 stored\n");
+  });
+
   it("takes the saved copy when the file was reopened from the stale list", async () => {
     const finish = pendingWrite();
     await act(async () => type("T1\n"));

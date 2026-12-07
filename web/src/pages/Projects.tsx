@@ -1709,6 +1709,10 @@ export function ProjectEditor({ project, composeAvailable, deployed, stack, onCl
   const [files, setFiles] = useState<ProjectFile[] | null>(null);
   const [active, setActive] = useState<string>("");
   const [draft, setDraft] = useState("");
+  // Set by every keystroke in the editor; cleared when a save starts and when a
+  // file is opened. Read by the reload after a save (#398).
+  const typedSinceSave = useRef(false);
+  const onEdit = (v: string) => { typedSinceSave.current = true; setDraft(v); };
   const [busy, setBusy] = useState("");
   // A preset applies to every host: saving one needs Projects write everywhere.
   const presetBlocked = useInstanceWideBlocked("projects");
@@ -1793,13 +1797,13 @@ export function ProjectEditor({ project, composeAvailable, deployed, stack, onCl
   const original = files?.find((f) => f.name === active)?.content ?? "";
   const dirty = files != null && active !== "" && draft !== original;
 
-  // afterSave is the file and text a save just wrote, and the file's content
-  // before it. The reload that follows must not replace what was typed while
-  // the save was in flight (#398): it takes the server's copy only when the
-  // editor still holds that file as saved or as it was before the save, and
-  // otherwise leaves the draft alone (the file then shows as unsaved, which it
-  // is). A file opened during the save stays open.
-  const loadFiles = useCallback((select?: string, afterSave?: { name: string; text: string; before: string }) => {
+  // afterSave names the file a save just wrote. The reload that follows must
+  // not replace what was typed while the save was in flight (#398): it shows
+  // the server's copy of that file only when nothing was typed into it since
+  // the save started (typedSinceSave), and otherwise leaves the draft alone
+  // (the file then shows as unsaved, which it is). A file opened during the
+  // save stays open.
+  const loadFiles = useCallback((select?: string, afterSave?: { name: string }) => {
     return api.projectFiles(project.id).then((fs) => {
       setFiles(fs);
       setActive((cur) => {
@@ -1807,7 +1811,7 @@ export function ProjectEditor({ project, composeAvailable, deployed, stack, onCl
         const pick = fs.find((f) => !f.isDir && f.name === want) ?? fs.find((f) => f.name === "compose.yml") ?? fs.find((f) => !f.isDir);
         if (pick) {
           if (!afterSave) setDraft(pick.content);
-          else setDraft((prev) => (pick.name === afterSave.name && (prev === afterSave.text || prev === afterSave.before) ? pick.content : prev));
+          else if (pick.name === afterSave.name && !typedSinceSave.current) setDraft(pick.content);
         }
         return pick?.name ?? "";
       });
@@ -1821,19 +1825,20 @@ export function ProjectEditor({ project, composeAvailable, deployed, stack, onCl
     if (dirty && !(await dialogs.confirm({ title: "Discard unsaved changes?", message: "This file has unsaved edits.", danger: true, confirmLabel: "Discard" }))) return;
     setActive(name);
     setCurrentDir(dirOf(name)); // new files land next to the one you opened
+    typedSinceSave.current = false;
     setDraft(files?.find((x) => x.name === name)?.content ?? "");
   };
 
   const save = async () => {
     setBusy("save");
-    // No select on the reload: the file open NOW stays open, even if another
-    // one was opened while the save was in flight.
-    // before: the file as the editor had it from the server when the save
-    // started. Showing that after the save means nothing new was typed — e.g.
-    // the file was reopened from the stale list mid-save — so the server's
-    // copy replaces it.
-    const name = active, text = draft, before = original;
-    try { await api.writeProjectFile(project.id, name, text); await loadFiles(undefined, { name, text, before }); }
+    // Nothing typed into the open file since this point means the reload may
+    // show the server's copy; anything typed (even back to the original text)
+    // is kept. Opening a file clears it too: its text then came from the list,
+    // not from the keyboard.
+    typedSinceSave.current = false;
+    const name = active, text = draft;
+    // No select on the reload: a file opened during the save stays open.
+    try { await api.writeProjectFile(project.id, name, text); await loadFiles(undefined, { name }); }
     catch (e) { dialogs.alert({ title: "Save failed", message: e instanceof Error ? e.message : "unknown error" }); }
     finally { setBusy(""); }
   };
@@ -2096,7 +2101,7 @@ export function ProjectEditor({ project, composeAvailable, deployed, stack, onCl
             ) : active ? (
               <div className="flex-1 min-h-0 overflow-hidden">
                 <Suspense fallback={<div className="h-full grid place-items-center text-muted"><Spinner /></div>}>
-                  <CodeEditor filename={active} value={draft} onChange={setDraft} serverCheck={serverCheck} />
+                  <CodeEditor filename={active} value={draft} onChange={onEdit} serverCheck={serverCheck} />
                 </Suspense>
               </div>
             ) : (

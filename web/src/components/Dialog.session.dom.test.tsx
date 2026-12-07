@@ -44,3 +44,29 @@ describe("dialogs and the session", () => {
     expect(container.textContent).toContain("Delete it?");
   });
 });
+
+// A 401 signs the tab out BEFORE the failed call's catch opens its error
+// dialog: a dialog opened with no user must not appear over the sign-in screen.
+describe("a dialog opened after sign-out", () => {
+  it("is settled as dismissed and never shown", async () => {
+    auth.user = null;
+    await render();
+    let answer: boolean | undefined;
+    let alerted = false;
+    await act(async () => {
+      void dialogs.confirm({ title: "Late confirm" }).then((v) => { answer = v; });
+      void dialogs.alert({ title: "Late error" }).then(() => { alerted = true; });
+    });
+    expect(container.textContent).not.toContain("Late confirm");
+    expect(container.textContent).not.toContain("Late error");
+    expect(answer).toBe(false);
+    expect(alerted).toBe(true);
+  });
+
+  it("opens normally again once signed in", async () => {
+    auth.user = { id: 2, username: "b" };
+    await render();
+    await act(async () => { void dialogs.confirm({ title: "Fresh confirm" }); });
+    expect(container.textContent).toContain("Fresh confirm");
+  });
+});

@@ -56,3 +56,28 @@ describe("useCanWrite and the host switcher", () => {
     expect(await renderOn(3)).toBe("false");
   });
 });
+
+// A host list that failed to load used to be cached as [] for the whole
+// session, so the local host's row id read as a remote host until sign-out.
+describe("a failed host-list fetch", () => {
+  it("is not cached: the next page asks again", async () => {
+    hosts.mockReset();
+    hosts.mockRejectedValueOnce(new Error("network down"))
+      .mockResolvedValue([{ id: 1, name: "local", kind: "local", address: "" }]);
+    expect(await renderOn(1)).toBe("false"); // unknown mapping: no write offered
+    act(() => root.unmount());
+    root = createRoot(container);
+    expect(await renderOn(1)).toBe("true");
+    expect(hosts).toHaveBeenCalledTimes(2);
+  });
+
+  it("a 403 is an answer and stays cached", async () => {
+    hosts.mockReset();
+    hosts.mockRejectedValue(Object.assign(new Error("forbidden"), { status: 403 }));
+    await renderOn(2);
+    act(() => root.unmount());
+    root = createRoot(container);
+    await renderOn(2);
+    expect(hosts).toHaveBeenCalledTimes(1);
+  });
+});

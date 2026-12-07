@@ -41,6 +41,10 @@ export function DialogProvider({ children }: { children: ReactNode }) {
 
   // open shows next, settling any dialog it replaces as dismissed.
   const open = (next: Pending) => {
+    if (signedOut.current) {
+      dismiss(next);
+      return;
+    }
     const prev = current.current;
     current.current = next;
     if (prev) dismiss(prev);
@@ -49,8 +53,16 @@ export function DialogProvider({ children }: { children: ReactNode }) {
 
   // A dialog left open when the session ends (or on sign-out) would sit over
   // the sign-in screen, acting on a session that is gone (#394): dismiss it.
-  // Tolerates a missing AuthProvider (tests render dialogs on their own).
-  const user = useAuth()?.user ?? null;
+  // Tolerates a missing AuthProvider (tests render dialogs on their own): with
+  // no provider there is no session to lose, and dialogs behave as before.
+  const auth = useAuth();
+  const user = auth?.user ?? null;
+  // Read synchronously by open(): a request refused with 401 signs the tab out
+  // before its caller's catch opens an error dialog, and by then the dismiss
+  // effect below has already run — so a dialog opened with no user is settled
+  // as dismissed at once instead of appearing over the sign-in screen.
+  const signedOut = useRef(false);
+  signedOut.current = auth != null && !user;
   useEffect(() => {
     if (user) return;
     const p = current.current;

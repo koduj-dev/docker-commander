@@ -38,6 +38,7 @@ export class LiveSocket {
     this.ws = ws;
 
     ws.onopen = () => {
+      if (this.ws !== ws) return;
       const reconnect = this.opened;
       this.opened = true;
       for (const [subId, msg] of this.subscriptions) {
@@ -46,14 +47,22 @@ export class LiveSocket {
       }
     };
     ws.onmessage = (ev) => {
+      if (this.ws !== ws) return;
       const frame = JSON.parse(ev.data) as Frame;
       this.handlers.get(frame.subId)?.(frame);
     };
+    // Only the CURRENT socket's close reconnects. A socket closed by close()
+    // can report its close after connect() has opened its successor (and reset
+    // closedByUser); acting on it then would schedule a second socket and
+    // orphan the first.
     ws.onclose = () => {
-      if (this.ws === ws) this.ws = null;
+      if (this.ws !== ws) return;
+      this.ws = null;
       if (!this.closedByUser) this.scheduleReconnect();
     };
-    ws.onerror = () => ws.close();
+    ws.onerror = () => {
+      if (this.ws === ws) ws.close();
+    };
   }
 
   private scheduleReconnect() {
@@ -96,8 +105,14 @@ export class LiveSocket {
     this.closedByUser = true;
     if (this.reconnectTimer != null) window.clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
-    this.ws?.close();
+    const old = this.ws;
     this.ws = null;
+    if (old) {
+      // Detached first: whatever it reports from now on is about a socket the
+      // client no longer owns.
+      old.onopen = old.onmessage = old.onclose = old.onerror = null;
+      old.close();
+    }
     this.handlers.clear();
     this.subscriptions.clear();
   }

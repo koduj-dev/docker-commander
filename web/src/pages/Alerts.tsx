@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Plus, Trash2, Webhook as WebhookIcon, Check, CheckCheck, Pencil, Download, Upload, X , ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, BellOff, Ban, Repeat, TrendingUp, TrendingDown} from "lucide-react";
+import { Plus, Trash2, Webhook as WebhookIcon, Check, CheckCheck, Pencil, Eye, Download, Upload, X , ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, BellOff, Ban, Repeat, TrendingUp, TrendingDown} from "lucide-react";
 import { Link } from "react-router-dom";
 import clsx from "clsx";
 import { api } from "../lib/api";
@@ -704,6 +704,7 @@ export function Rules() {
           key={editing?.id ?? "new"}
           hooks={hooks}
           existing={editing}
+          viewOnly={blocked && editing != null}
           onDone={() => { setShowForm(false); setEditing(null); load(); }}
         />
       )}
@@ -738,7 +739,7 @@ export function Rules() {
                   </td>
                   <td className="px-4 py-2.5 text-right">
                     <div className="flex items-center justify-end gap-1">
-                      <button className="btn-ghost px-2 py-1 disabled:opacity-40" {...gated(blocked, "alerts", "Edit")} onClick={() => { setShowForm(false); setEditing(r); }}><Pencil className="h-4 w-4" /></button>
+                      <button className="btn-ghost px-2 py-1" title={blocked ? "View" : "Edit"} onClick={() => { setShowForm(false); setEditing(r); }}>{blocked ? <Eye className="h-4 w-4" /> : <Pencil className="h-4 w-4" />}</button>
                       <button className="btn-ghost px-2 py-1 text-danger disabled:opacity-40" {...gated(blocked, "alerts", "Delete")} onClick={() => del(r)}><Trash2 className="h-4 w-4" /></button>
                     </div>
                   </td>
@@ -752,7 +753,9 @@ export function Rules() {
   );
 }
 
-function RuleForm({ hooks, existing, onDone }: { hooks: Webhook[]; existing?: AlertRule | null; onDone: () => void }) {
+// viewOnly: an account that can't change instance-wide rules can still open
+// one to see how it is set up; every field is disabled and Save is refused.
+function RuleForm({ hooks, existing, onDone, viewOnly = false }: { hooks: Webhook[]; existing?: AlertRule | null; onDone: () => void; viewOnly?: boolean }) {
   // Prefill from an existing rule when editing (config is a raw JSON string).
   const cfg: Record<string, unknown> = (() => { try { return existing ? JSON.parse(existing.config) : {}; } catch { return {}; } })();
   const [name, setName] = useState(existing?.name ?? "");
@@ -806,6 +809,7 @@ function RuleForm({ hooks, existing, onDone }: { hooks: Webhook[]; existing?: Al
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (viewOnly) return;
     setBusy(true);
     try {
       const body = {
@@ -823,6 +827,7 @@ function RuleForm({ hooks, existing, onDone }: { hooks: Webhook[]; existing?: Al
 
   return (
     <form onSubmit={submit} className="card p-5 space-y-4">
+      <fieldset disabled={viewOnly} className="space-y-4 min-w-0 border-0 p-0 m-0">
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div>
           <label className="label">Rule name</label>
@@ -1001,9 +1006,11 @@ function RuleForm({ hooks, existing, onDone }: { hooks: Webhook[]; existing?: Al
         </label>
       )}
 
+      </fieldset>
       <div className="flex justify-end gap-2">
-        <button type="button" className="btn-ghost" onClick={onDone}>Cancel</button>
-        <button className="btn-primary" disabled={busy}>{busy ? "Saving…" : existing ? "Save changes" : "Create rule"}</button>
+        {viewOnly && <span className="text-xs text-muted mr-auto self-center" role="note">{instanceWideReason("alerts")}</span>}
+        <button type="button" className="btn-ghost" onClick={onDone}>{viewOnly ? "Close" : "Cancel"}</button>
+        <button className="btn-primary disabled:opacity-40" disabled={busy || viewOnly} title={viewOnly ? instanceWideReason("alerts") : undefined}>{busy ? "Saving…" : existing ? "Save changes" : "Create rule"}</button>
       </div>
     </form>
   );

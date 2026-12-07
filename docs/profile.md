@@ -151,8 +151,9 @@ when no remote host is included) when a role lets you change things only on some
 hosts. Records that apply to every host (alert rules, log parsing rules, project
 templates, service blocks, compose fragments, registries, adding a host) need
 *view and change*; with less, every control that would change them (new, edit,
-toggle, duplicate, rename, delete) is disabled with a note saying why, and their
-files open read-only.
+toggle, duplicate, rename, delete) is disabled with a note saying why, and
+presets, service blocks, shared definitions and alert rules open read-only, so
+you can still see how they are set up.
 
 For an **admin** it says so plainly. Admin is not a role or a grant: it bypasses
 the permission system, so there is nothing to compute. Every section, read and

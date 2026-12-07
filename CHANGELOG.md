@@ -88,8 +88,8 @@ All notable changes to Docker Commander are documented here. The format follows
   editing, toggling, duplicating, renaming and deleting registries, alert
   rules (and importing them), log parsing rules, presets, service blocks and
   shared definitions (also from the New project builder and "Save as preset"
-  in the editor), and adding a host. Their files and definitions open
-  read-only instead.
+  in the editor), and adding a host. Presets, service blocks, shared
+  definitions and alert rules open read-only instead, saying why.
 - **Moving a project that allows host paths** explains, before saving, that
   keeping the setting needs write access to Hosts on the new host, and the
   refusal says to untick "Allow host paths" or ask an admin. Moving a project
@@ -208,11 +208,15 @@ All notable changes to Docker Commander are documented here. The format follows
 - **An ended session goes back to the sign-in screen.** When the session
   expires or is signed out from another device, the first refused request
   signs the tab out, with a note saying why, instead of pages showing empty
-  lists and actions failing silently. An open dialog is closed, the live
-  connection stops retrying until the next sign-in (also after signing out),
-  and an image build refused for a lost session signs out too (#394).
+  lists and actions failing silently. An open dialog is closed and none opens
+  over the sign-in screen (the refused action's own error included), the live
+  connection stops retrying until the next sign-in (also after signing out,
+  and without a second connection when signing straight back in), the host
+  chosen in the sidebar is forgotten, and an image build refused for a lost
+  session signs out too (#394).
 - **Typing while a file saves is kept.** In the project and template editors,
-  text typed while Save was in flight was replaced by the saved copy (#398).
+  text typed while Save was in flight was replaced by the saved copy, also
+  when it was typed back to the original text (#398).
 - The alert feed ignores a slow answer for filters that have since changed,
   and opening a second confirmation dialog while one is open closes the first
   as cancelled instead of leaving it waiting forever (#400).
