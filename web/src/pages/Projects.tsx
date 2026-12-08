@@ -14,6 +14,7 @@ import { buildTree, TreeItem } from "../components/FileTree";
 import { PageHeader } from "../layout/Shell";
 import { EmptyState, Spinner, StateBadge } from "../components/ui";
 import { useDialogs } from "../components/Dialog";
+import { useCanWriteOn } from "../auth/access";
 // CodeMirror is ~440 KB — load it only when a project editor is actually opened.
 const CodeEditor = lazy(() => import("../components/CodeEditor").then((m) => ({ default: m.CodeEditor })));
 import { getPref, setPref } from "../lib/prefs";
@@ -21,9 +22,22 @@ import { useDockerEventTick } from "../lib/dockerEvents";
 import { composeOutputText } from "../lib/composeOutput";
 import { deployProjectWithPolicyGate, restoreRevisionWithPolicyGate } from "../lib/deployPolicy";
 import { resolveServiceState } from "../lib/composeState";
+import { gated, useInstanceWideBlocked } from "../components/InstanceWide";
 
 type Output = { title: string; text: string; ok: boolean };
 type Kind = "deploy" | "down" | "restart";
+
+// confirmDown asks before `docker compose down` (#392): it removes every
+// container and network of the project, and its button sits right next to
+// Deploy. Every other remove in the app asks first; so does this.
+async function confirmDown(dialogs: ReturnType<typeof useDialogs>, name: string): Promise<boolean> {
+  return dialogs.confirm({
+    title: `Take "${name}" down?`,
+    message: <>This runs <code className="font-mono text-text">docker compose down</code>: every container and network of the project is stopped and removed. Named volumes and the project's files are kept, and Deploy brings it back.</>,
+    danger: true,
+    confirmLabel: "Down",
+  });
+}
 
 /**
  * Asks whether to also delete the volumes seeded on a remote host for this
@@ -34,6 +48,17 @@ type Kind = "deploy" | "down" | "restart";
  * Shared by both delete paths (the project list and the editor's
  * "that was the last file" prompt) so neither can silently skip the offer.
  */
+// hostPathsRefusal turns the server's 403 for host paths into what to do about
+// it, or returns null for any other error. The project settings can't tell the
+// whole answer up front (access may still be loading, or have changed), so the
+// refusal itself is explained as well.
+export function hostPathsRefusal(e: unknown, mode: "keep" | "enable", hostName: string): string | null {
+  if (!(e instanceof ApiError) || e.status !== 403 || !/host paths/i.test(e.message)) return null;
+  return mode === "keep"
+    ? `This project allows host paths, and keeping that on ${hostName} needs write access to the Hosts section there. Untick "Allow host paths" to move it, or ask an admin.`
+    : `Allowing host paths on ${hostName} needs write access to the Hosts section there. Ask an admin, or leave it off.`;
+}
+
 async function confirmSeedVolumeCleanup(dialogs: ReturnType<typeof useDialogs>, p: Project): Promise<boolean> {
   if (p.hostId === 0) return false;
   const seeded = await api.projectSeedVolumes(p.id).catch(() => ({ volumes: [] as string[] }));
@@ -846,6 +871,7 @@ export function Projects() {
 
 
   const runCompose = async (p: Project, kind: Kind) => {
+    if (kind === "down" && !(await confirmDown(dialogs, p.name))) return;
     setBusy(p.slug);
     try {
       const r = kind === "deploy" ? await deployProjectWithPolicyGate(p.id, getPref<string[]>(`projects.profiles.${p.slug}`, []), dialogs)
@@ -1241,6 +1267,17 @@ function EditProjectModal({ project, hosts, deployed, onClose, onSaved }: { proj
   // not "run a second copy". It is destructive, so the confirm below spells out
   // exactly what goes — unticking it keeps the old behaviour.
   const [tearDown, setTearDown] = useState(true);
+  const targetName = hosts.find((h) => h.id === hostId)?.name ?? "the target host";
+  // Host paths are a remote-deploy opt-in: on the local host they mean nothing,
+  // so moving a project home drops the opt-in (narrowing is always allowed)
+  // instead of asking for authority over a host that doesn't need it.
+  const sendHostPaths = allowHostPaths && hostId !== 0;
+  // Keeping or turning on host paths for a host the opt-in wasn't granted for
+  // needs Hosts write on that host — the server refuses it otherwise
+  // (GHSA-j64h-39pj-r6jx). Say so before the click, not after.
+  const needsHostsWrite = sendHostPaths && (!project.allowRemoteHostPaths || hostChanged);
+  const canHosts = useCanWriteOn("hosts", hostId);
+  const hostPathsBlocked = needsHostsWrite && canHosts === false;
 
   const save = async () => {
     const n = name.trim();
@@ -1258,7 +1295,7 @@ function EditProjectModal({ project, hosts, deployed, onClose, onSaved }: { proj
     }))) return;
     setBusy(true); setErr("");
     try {
-      const res = await api.renameProject(project.id, n, hostId, allowHostPaths, moving && tearDown);
+      const res = await api.renameProject(project.id, n, hostId, sendHostPaths, moving && tearDown);
       if (res.volumeError) {
         // The stack is down and the project has moved; only the seed cleanup
         // failed. Say so rather than reporting a clean success.
@@ -1269,7 +1306,7 @@ function EditProjectModal({ project, hosts, deployed, onClose, onSaved }: { proj
       }
       onSaved();
     }
-    catch (e) { setErr(e instanceof Error ? e.message : "save failed"); setBusy(false); }
+    catch (e) { setErr(hostPathsRefusal(e, project.allowRemoteHostPaths ? "keep" : "enable", targetName) ?? (e instanceof Error ? e.message : "save failed")); setBusy(false); }
   };
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={onClose}>
@@ -1307,6 +1344,13 @@ function EditProjectModal({ project, hosts, deployed, onClose, onSaved }: { proj
             </span>
           </label>
         )}
+        {hostPathsBlocked && (
+          <p className="text-xs text-warn rounded-lg border border-warn/40 bg-warn/5 p-2" role="note">
+            {project.allowRemoteHostPaths && hostChanged
+              ? <>This project allows host paths. Moving it to <strong>{targetName}</strong> keeps that, which needs write access to <strong>Hosts</strong> on {targetName} — your account doesn&apos;t have it. Untick <em>Allow host paths</em> to move it, or ask an admin.</>
+              : <>Allowing host paths on <strong>{targetName}</strong> needs write access to <strong>Hosts</strong> there — your account doesn&apos;t have it. Ask an admin.</>}
+          </p>
+        )}
         {err && <p className="text-sm text-danger">{err}</p>}
         <div className="flex justify-end gap-2">
           <button className="btn-ghost" onClick={onClose}>Cancel</button>
@@ -1333,6 +1377,9 @@ function NewProjectModal({ hosts, onClose, onCreated }: { hosts: Host[]; onClose
   const [file, setFile] = useState<File | null>(null);
   const [customOpen, setCustomOpen] = useState(false);
   const [customFragOpen, setCustomFragOpen] = useState(false);
+  // Templates, service blocks and shared definitions apply to every host:
+  // saving or deleting one needs Projects write on every host.
+  const catalogBlocked = useInstanceWideBlocked("projects");
   const [builderTab, setBuilderTab] = useState<BuilderTab>("services");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -1504,7 +1551,7 @@ function NewProjectModal({ hosts, onClose, onCreated }: { hosts: Host[]; onClose
                     </div>
                     <div className="text-xs text-muted">{t.description}</div>
                   </button>
-                  {t.deletable && <button type="button" className="btn-ghost px-2 py-1 text-danger" title="Delete template" onClick={() => deleteItem("template", t.id, t.name)}><Trash2 className="h-3.5 w-3.5" /></button>}
+                  {t.deletable && <button type="button" className="btn-ghost px-2 py-1 text-danger disabled:opacity-40" {...gated(catalogBlocked, "projects", "Delete template")} onClick={() => deleteItem("template", t.id, t.name)}><Trash2 className="h-3.5 w-3.5" /></button>}
                 </div>
               ))}
             </div>
@@ -1565,7 +1612,7 @@ function NewProjectModal({ hosts, onClose, onCreated }: { hosts: Host[]; onClose
                   </div>
                   {customOpen
                     ? <CustomBlockForm onClose={() => setCustomOpen(false)} onSaved={() => { setCustomOpen(false); loadCatalog(); }} />
-                    : <button type="button" className="btn-ghost px-3 py-1.5 text-sm" onClick={() => setCustomOpen(true)}><Plus className="h-4 w-4" /> Custom service…</button>}
+                    : <button type="button" className="btn-ghost px-3 py-1.5 text-sm disabled:opacity-40" {...gated(catalogBlocked, "projects")} onClick={() => setCustomOpen(true)}><Plus className="h-4 w-4" /> Custom service…</button>}
                 </div>
               )}
 
@@ -1589,7 +1636,7 @@ function NewProjectModal({ hosts, onClose, onCreated }: { hosts: Host[]; onClose
                                 </div>
                                 <div className="text-xs text-muted">{f.description}</div>
                               </button>
-                              {f.deletable && <button type="button" className="btn-ghost px-1.5 py-1 text-danger" title="Delete definition" onClick={() => deleteItem("fragment", f.id, f.name)}><Trash2 className="h-3.5 w-3.5" /></button>}
+                              {f.deletable && <button type="button" className="btn-ghost px-1.5 py-1 text-danger disabled:opacity-40" {...gated(catalogBlocked, "projects", "Delete definition")} onClick={() => deleteItem("fragment", f.id, f.name)}><Trash2 className="h-3.5 w-3.5" /></button>}
                             </div>
                           </div>
                         );
@@ -1598,7 +1645,7 @@ function NewProjectModal({ hosts, onClose, onCreated }: { hosts: Host[]; onClose
                   )}
                   {customFragOpen
                     ? <CustomFragmentForm onClose={() => setCustomFragOpen(false)} onSaved={() => { setCustomFragOpen(false); loadCatalog(); }} />
-                    : <button type="button" className="btn-ghost px-3 py-1.5 text-sm" onClick={() => setCustomFragOpen(true)}><Plus className="h-4 w-4" /> Custom definition…</button>}
+                    : <button type="button" className="btn-ghost px-3 py-1.5 text-sm disabled:opacity-40" {...gated(catalogBlocked, "projects")} onClick={() => setCustomFragOpen(true)}><Plus className="h-4 w-4" /> Custom definition…</button>}
                 </div>
               )}
 
@@ -1662,7 +1709,13 @@ export function ProjectEditor({ project, composeAvailable, deployed, stack, onCl
   const [files, setFiles] = useState<ProjectFile[] | null>(null);
   const [active, setActive] = useState<string>("");
   const [draft, setDraft] = useState("");
+  // Set by every keystroke in the editor; cleared when a save starts and when a
+  // file is opened. Read by the reload after a save (#398).
+  const typedSinceSave = useRef(false);
+  const onEdit = (v: string) => { typedSinceSave.current = true; setDraft(v); };
   const [busy, setBusy] = useState("");
+  // A preset applies to every host: saving one needs Projects write everywhere.
+  const presetBlocked = useInstanceWideBlocked("projects");
   const [profiles, setProfiles] = useState<string[]>([]);
   const [selectedProfiles, setSelectedProfiles] = useState<string[]>(() => getPref<string[]>(`projects.profiles.${project.slug}`, []));
   // Seeded from the project prop, then updated locally right after a
@@ -1744,13 +1797,22 @@ export function ProjectEditor({ project, composeAvailable, deployed, stack, onCl
   const original = files?.find((f) => f.name === active)?.content ?? "";
   const dirty = files != null && active !== "" && draft !== original;
 
-  const loadFiles = useCallback((select?: string) => {
+  // afterSave names the file a save just wrote. The reload that follows must
+  // not replace what was typed while the save was in flight (#398): it shows
+  // the server's copy of that file only when nothing was typed into it since
+  // the save started (typedSinceSave), and otherwise leaves the draft alone
+  // (the file then shows as unsaved, which it is). A file opened during the
+  // save stays open.
+  const loadFiles = useCallback((select?: string, afterSave?: { name: string }) => {
     return api.projectFiles(project.id).then((fs) => {
       setFiles(fs);
       setActive((cur) => {
         const want = select ?? cur;
         const pick = fs.find((f) => !f.isDir && f.name === want) ?? fs.find((f) => f.name === "compose.yml") ?? fs.find((f) => !f.isDir);
-        if (pick) setDraft(pick.content);
+        if (pick) {
+          if (!afterSave) setDraft(pick.content);
+          else if (pick.name === afterSave.name && !typedSinceSave.current) setDraft(pick.content);
+        }
         return pick?.name ?? "";
       });
       return fs;
@@ -1763,12 +1825,20 @@ export function ProjectEditor({ project, composeAvailable, deployed, stack, onCl
     if (dirty && !(await dialogs.confirm({ title: "Discard unsaved changes?", message: "This file has unsaved edits.", danger: true, confirmLabel: "Discard" }))) return;
     setActive(name);
     setCurrentDir(dirOf(name)); // new files land next to the one you opened
+    typedSinceSave.current = false;
     setDraft(files?.find((x) => x.name === name)?.content ?? "");
   };
 
   const save = async () => {
     setBusy("save");
-    try { await api.writeProjectFile(project.id, active, draft); loadFiles(active); }
+    // Nothing typed into the open file since this point means the reload may
+    // show the server's copy; anything typed (even back to the original text)
+    // is kept. Opening a file clears it too: its text then came from the list,
+    // not from the keyboard.
+    typedSinceSave.current = false;
+    const name = active, text = draft;
+    // No select on the reload: a file opened during the save stays open.
+    try { await api.writeProjectFile(project.id, name, text); await loadFiles(undefined, { name }); }
     catch (e) { dialogs.alert({ title: "Save failed", message: e instanceof Error ? e.message : "unknown error" }); }
     finally { setBusy(""); }
   };
@@ -1840,6 +1910,7 @@ export function ProjectEditor({ project, composeAvailable, deployed, stack, onCl
   };
 
   const runCompose = async (kind: Kind, opts?: { pull?: boolean }) => {
+    if (kind === "down" && !(await confirmDown(dialogs, project.name))) return;
     if (dirty && !(await dialogs.confirm({ title: "Unsaved changes", message: "Continue with the last saved files?", confirmLabel: "Continue" }))) return;
     setBusy(kind);
     try {
@@ -1912,7 +1983,7 @@ export function ProjectEditor({ project, composeAvailable, deployed, stack, onCl
             <div className="text-xs text-muted font-mono">{project.slug}</div>
           </div>
           <div className="flex items-center gap-1 ml-auto">
-            <button className="btn-ghost px-2 h-8" title="Save as preset" onClick={() => setSaveTpl(true)}><LayoutTemplate className="h-4 w-4" /></button>
+            <button className="btn-ghost px-2 h-8 disabled:opacity-40" {...gated(presetBlocked, "projects", "Save as preset")} onClick={() => setSaveTpl(true)}><LayoutTemplate className="h-4 w-4" /></button>
             <button className="btn-ghost px-2 h-8" title="Secrets" onClick={() => setShowSecrets(true)}><Lock className="h-4 w-4" /></button>
             <a className="btn-ghost px-2 h-8" title="Download project as .zip" href={api.projectDownloadUrl(project.id)}><Download className="h-4 w-4" /></a>
             <button className="btn-ghost px-3 h-8 text-sm disabled:opacity-40" disabled={!composeAvailable || busy === "preview"} onClick={showPreview} title="See what a deploy would change before running it">
@@ -2030,7 +2101,7 @@ export function ProjectEditor({ project, composeAvailable, deployed, stack, onCl
             ) : active ? (
               <div className="flex-1 min-h-0 overflow-hidden">
                 <Suspense fallback={<div className="h-full grid place-items-center text-muted"><Spinner /></div>}>
-                  <CodeEditor filename={active} value={draft} onChange={setDraft} serverCheck={serverCheck} />
+                  <CodeEditor filename={active} value={draft} onChange={onEdit} serverCheck={serverCheck} />
                 </Suspense>
               </div>
             ) : (

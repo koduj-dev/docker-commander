@@ -4,6 +4,11 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { AuthProvider, useAuth } from "./AuthContext";
 import { alertPulseSnapshot, pollAlertsOnce, resetAlertStream } from "../lib/alertStream";
+import { noteResponse } from "../lib/unauthorized";
+import * as session from "../lib/session";
+
+const stopLive = vi.hoisted(() => vi.fn());
+vi.mock("../lib/live", () => ({ stopLive }));
 
 // The wiring test for logout.
 //
@@ -29,10 +34,12 @@ vi.mock("../lib/api", () => ({
 let container: HTMLDivElement;
 let root: Root;
 let logout: () => Promise<void>;
+let current: ReturnType<typeof useAuth>;
 
 function Probe() {
   const auth = useAuth();
   logout = auth.logout;
+  current = auth;
   return null;
 }
 
@@ -98,5 +105,52 @@ describe("logout", () => {
     alerts.mockResolvedValueOnce({ events: [{ id: 15 }, { id: 12 }], unread: 2 });
     await pollAlertsOnce();
     expect(alertPulseSnapshot().fresh).toEqual([]);
+  });
+});
+
+// #394: when the server ends the session under an open tab, every poll answers
+// 401. The app must go back to the sign-in screen once — not leave the pages
+// showing their failures as empty lists, and not sign out again per request.
+describe("a session ended by the server", () => {
+  it("signs out once on the first 401, however many follow", async () => {
+    expect(current.user?.username).toBe("alice");
+    const clear = vi.spyOn(session, "clearUserState");
+    await act(async () => {
+      noteResponse("/api/containers", 401);
+      noteResponse("/api/registries", 401);
+      noteResponse("/api/alerts", 401);
+    });
+    expect(current.user).toBeNull();
+    expect(current.sessionEnded).toBe(true);
+    expect(clear).toHaveBeenCalledTimes(1);
+    clear.mockRestore();
+  });
+
+  it("ignores a 401 from the sign-in routes", async () => {
+    await act(async () => noteResponse("/api/auth/login", 401));
+    expect(current.user?.username).toBe("alice");
+    expect(current.sessionEnded).toBe(false);
+  });
+
+  it("clears the notice at the next sign-in", async () => {
+    await act(async () => noteResponse("/api/containers", 401));
+    expect(current.sessionEnded).toBe(true);
+    await act(async () => current.setUser({ id: 1, username: "alice", role: "user" } as never));
+    expect(current.sessionEnded).toBe(false);
+  });
+});
+
+// #394: the live socket's reconnect loop must end with the session.
+describe("the live socket", () => {
+  it("is stopped when the server ends the session", async () => {
+    stopLive.mockClear();
+    await act(async () => noteResponse("/api/containers", 401));
+    expect(stopLive).toHaveBeenCalledTimes(1);
+  });
+
+  it("is stopped on sign-out", async () => {
+    stopLive.mockClear();
+    await act(async () => { await logout(); });
+    expect(stopLive).toHaveBeenCalledTimes(1);
   });
 });

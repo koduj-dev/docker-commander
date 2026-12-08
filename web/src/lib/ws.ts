@@ -9,85 +9,114 @@ type Frame =
   | { type: "log"; subId: string; data: unknown }
   | { type: "error"; subId: string; message: string }
   | { type: "end"; subId: string }
-  | { type: "pong"; subId: string };
+  | { type: "pong"; subId: string }
+  // Synthetic, never from the server: the socket reconnected and this
+  // subscription is being sent again. A logs subscription re-sends its tail, so
+  // the consumer drops the lines it holds first or shows them twice (#393).
+  | { type: "reset"; subId: string };
 
 type Handler = (frame: Frame) => void;
 
 export class LiveSocket {
   private ws: WebSocket | null = null;
   private handlers = new Map<string, Handler>();
-  private pending: string[] = [];
+  // The subscribe message of every live subscription. It is the only record of
+  // what to subscribe: a message is never queued while the socket is down,
+  // because onopen sends this whole map. Queuing as well used to send a
+  // subscribe made while disconnected twice — once from the queue, once as a
+  // re-subscription (#393).
+  private subscriptions = new Map<string, object>();
   private reconnectTimer: number | null = null;
   private closedByUser = false;
+  // Whether a socket has opened before: the first open subscribes, every later
+  // one RE-subscribes and tells the consumers to reset.
+  private opened = false;
 
   connect() {
     this.closedByUser = false;
     const ws = new WebSocket(wsUrl("/api/ws"));
     this.ws = ws;
 
+    // The `this.ws !== ws` checks in onopen/onmessage/onerror are defence in
+    // depth: close() detaches a socket's handlers, so they can't run for one
+    // the client has let go of.
     ws.onopen = () => {
-      // Flush any subscribe messages queued while disconnected.
-      for (const msg of this.pending) ws.send(msg);
-      this.pending = [];
+      if (this.ws !== ws) return;
+      const reconnect = this.opened;
+      this.opened = true;
+      for (const [subId, msg] of this.subscriptions) {
+        if (reconnect) this.handlers.get(subId)?.({ type: "reset", subId });
+        ws.send(JSON.stringify(msg));
+      }
     };
     ws.onmessage = (ev) => {
+      if (this.ws !== ws) return;
       const frame = JSON.parse(ev.data) as Frame;
       this.handlers.get(frame.subId)?.(frame);
     };
+    // Only the CURRENT socket's close reconnects. A socket closed by close()
+    // can report its close after connect() has opened its successor (and reset
+    // closedByUser); acting on it then would schedule a second socket and
+    // orphan the first.
     ws.onclose = () => {
+      if (this.ws !== ws) return;
       this.ws = null;
       if (!this.closedByUser) this.scheduleReconnect();
     };
-    ws.onerror = () => ws.close();
+    ws.onerror = () => {
+      if (this.ws === ws) ws.close();
+    };
   }
 
   private scheduleReconnect() {
     if (this.reconnectTimer != null) return;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
+      // onopen subscribes everything still in the map.
       this.connect();
-      // Re-subscribe everything that still has a handler.
-      for (const subId of this.handlers.keys()) {
-        const resend = this.resubscribe.get(subId);
-        if (resend) this.send(resend);
-      }
     }, 1500);
   }
 
-  private resubscribe = new Map<string, object>();
+  // sendNow sends when the socket is open and otherwise drops the message:
+  // subscribe state lives in `subscriptions`, and an unsubscribe for a socket
+  // that is gone has nothing to undo.
+  private sendNow(obj: object) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(obj));
+  }
 
-  private send(obj: object) {
-    const msg = JSON.stringify(obj);
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(msg);
-    else this.pending.push(msg);
+  private subscribe(subId: string, msg: object, onFrame: Handler) {
+    this.handlers.set(subId, onFrame);
+    this.subscriptions.set(subId, msg);
+    this.sendNow(msg);
   }
 
   subscribeStats(subId: string, containerId: string, onFrame: Handler) {
-    this.handlers.set(subId, onFrame);
-    const msg = { type: "subscribe", channel: "stats", subId, containerId, hostId: hostIdOrZero() };
-    this.resubscribe.set(subId, msg);
-    this.send(msg);
+    this.subscribe(subId, { type: "subscribe", channel: "stats", subId, containerId, hostId: hostIdOrZero() }, onFrame);
   }
 
   subscribeLogs(subId: string, containerId: string, tail: string, onFrame: Handler) {
-    this.handlers.set(subId, onFrame);
-    const msg = { type: "subscribe", channel: "logs", subId, containerId, tail, hostId: hostIdOrZero() };
-    this.resubscribe.set(subId, msg);
-    this.send(msg);
+    this.subscribe(subId, { type: "subscribe", channel: "logs", subId, containerId, tail, hostId: hostIdOrZero() }, onFrame);
   }
 
   unsubscribe(subId: string) {
     this.handlers.delete(subId);
-    this.resubscribe.delete(subId);
-    this.send({ type: "unsubscribe", subId });
+    this.subscriptions.delete(subId);
+    this.sendNow({ type: "unsubscribe", subId });
   }
 
   close() {
     this.closedByUser = true;
     if (this.reconnectTimer != null) window.clearTimeout(this.reconnectTimer);
-    this.ws?.close();
+    this.reconnectTimer = null;
+    const old = this.ws;
     this.ws = null;
+    if (old) {
+      // Detached first: whatever it reports from now on is about a socket the
+      // client no longer owns.
+      old.onopen = old.onmessage = old.onclose = old.onerror = null;
+      old.close();
+    }
     this.handlers.clear();
-    this.resubscribe.clear();
+    this.subscriptions.clear();
   }
 }

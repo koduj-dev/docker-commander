@@ -96,3 +96,20 @@ describe("killing a container", () => {
     expect(containerAction).toHaveBeenCalledWith("abc123def456", "stop");
   });
 });
+
+// A failed action used to just stop the spinner (#391): Start failing with
+// "port is already allocated" showed nothing at all.
+describe("a failed container action", () => {
+  it("shows the server's error", async () => {
+    containerAction.mockRejectedValueOnce(new Error("port is already allocated"));
+    await act(async () => button("Restart").click());
+    expect(containerAction).toHaveBeenCalledWith("abc123def456", "restart");
+    expect(container.textContent).toContain("Could not restart the container");
+    expect(container.textContent).toContain("port is already allocated");
+  });
+
+  it("shows nothing when the action succeeds", async () => {
+    await act(async () => button("Restart").click());
+    expect(container.textContent).not.toContain("Could not");
+  });
+});

@@ -22,8 +22,9 @@ vi.mock("../lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/api")>();
   return { ...actual, api: { login, verify2fa, passkeyLoginBegin, passkeyLoginFinish, passwordlessBegin, passwordlessFinish, passkeySupport } };
 });
+const authState = vi.hoisted(() => ({ sessionEnded: false }));
 vi.mock("../auth/AuthContext", () => ({
-  useAuth: () => ({ refresh: () => Promise.resolve() }),
+  useAuth: () => ({ refresh: () => Promise.resolve(), sessionEnded: authState.sessionEnded }),
 }));
 
 let container: HTMLDivElement;
@@ -280,5 +281,17 @@ describe("passwordless sign-in", () => {
     await act(async () => button.dispatchEvent(new MouseEvent("click", { bubbles: true })));
 
     expect(container.textContent).toContain("did not verify who you are");
+  });
+});
+
+// #394: arriving here because the server ended the session says so, rather than
+// dropping the person on a blank sign-in form with no idea why.
+describe("Login after the session ended", () => {
+  it("explains why, only when the session was ended", async () => {
+    expect(container.textContent).not.toContain("Your session has ended");
+    authState.sessionEnded = true;
+    await act(async () => root.render(<Login />));
+    expect(container.querySelector('[role="status"]')?.textContent).toContain("Your session has ended");
+    authState.sessionEnded = false;
   });
 });

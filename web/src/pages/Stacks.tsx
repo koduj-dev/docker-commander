@@ -10,6 +10,7 @@ import { useDialogs } from "../components/Dialog";
 import { useDockerEventTick } from "../lib/dockerEvents";
 import { getPref, setPref } from "../lib/prefs";
 import { shortId } from "../lib/format";
+import { errorMessage } from "../lib/errors";
 
 type ComposeView = {
   project: string;
@@ -120,11 +121,17 @@ export function Stacks() {
       return;
     setBusy(project);
     try {
-      await api.stackAction(project, action);
-      load();
+      // A failed compose action answers 200 {ok:false, error} (#391): read it,
+      // or a failed Stop looks exactly like a successful one.
+      const r = await api.stackAction(project, action);
+      if (!r.ok) await dialogs.alert({ title: `Could not ${action} ${project}`, message: r.error || "the action failed" });
+    } catch (e) {
+      // 409 while another action runs, 403, 5xx.
+      await dialogs.alert({ title: `Could not ${action} ${project}`, message: errorMessage(e) });
     } finally {
       setBusy("");
     }
+    load();
   };
 
   const viewCompose = async (project: string) => {

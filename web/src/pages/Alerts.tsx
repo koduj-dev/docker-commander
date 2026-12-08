@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Plus, Trash2, Webhook as WebhookIcon, Check, CheckCheck, Pencil, Download, Upload, X , ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, BellOff, Ban, Repeat, TrendingUp, TrendingDown} from "lucide-react";
+import { Plus, Trash2, Webhook as WebhookIcon, Check, CheckCheck, Pencil, Eye, Download, Upload, X , ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, BellOff, Ban, Repeat, TrendingUp, TrendingDown} from "lucide-react";
 import { Link } from "react-router-dom";
 import clsx from "clsx";
 import { api } from "../lib/api";
@@ -13,6 +13,9 @@ import { Tabs } from "../components/Tabs";
 import { useDialogs } from "../components/Dialog";
 import { useAlertPulse } from "../lib/alertStream";
 import { getPref, setPref } from "../lib/prefs";
+import { errorMessage } from "../lib/errors";
+import { InstanceWideNotice, gated, instanceWideReason, useInstanceWideBlocked } from "../components/InstanceWide";
+import { useLatestRequest } from "../lib/latestRequest";
 
 // Metric names understood by a resource rule. "cpu" is Docker's own
 // one-core-is-100% figure; "cpu_total" normalises it across the host's cores.
@@ -118,16 +121,23 @@ function Feed({ onAckAllReady }: { onAckAllReady: (fn: (() => void) | null) => v
   // just shrank to one page shows an empty table and looks like a bug.
   useEffect(() => setOffset(0), [severity, kind, container, rule, q, unacked, host, showRepeats]);
 
+  // A filter change and the alert poll both reload; only the newest answer
+  // counts, or a slow request for the old filters overwrites the new ones (#400).
+  const begin = useLatestRequest();
   const load = useCallback(() => {
+    const latest = begin();
     api
       .alerts({ severity, kind, hideRepeats, container, rule, q, unacked, host: host === "" ? undefined : Number(host), sort, desc, limit: PAGE, offset })
       .then((r) => {
+        if (!latest()) return;
         setEvents(r.events);
         setTotal(r.total);
         setOutstanding(r.outstanding);
       })
-      .catch(() => setEvents([]));
-  }, [severity, kind, hideRepeats, container, rule, q, unacked, host, sort, desc, offset]);
+      .catch(() => {
+        if (latest()) setEvents([]);
+      });
+  }, [severity, kind, hideRepeats, container, rule, q, unacked, host, sort, desc, offset, begin]);
 
   // Refresh on the shared alert poll rather than a timer of its own: a second
   // interval is what made a toast arrive seconds after its row appeared.
@@ -137,7 +147,11 @@ function Feed({ onAckAllReady }: { onAckAllReady: (fn: (() => void) | null) => v
   }, [load, pulse.tick]);
 
   const ack = async (id: number) => {
-    await api.ackAlert(id);
+    try {
+      await api.ackAlert(id);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not acknowledge the alert", message: errorMessage(e) });
+    }
     load();
   };
 
@@ -174,7 +188,11 @@ function Feed({ onAckAllReady }: { onAckAllReady: (fn: (() => void) | null) => v
       }))
     )
       return;
-    await api.ackAllAlerts({ severity, kind, hideRepeats, container, rule, q, host: host === "" ? undefined : Number(host) });
+    try {
+      await api.ackAllAlerts({ severity, kind, hideRepeats, container, rule, q, host: host === "" ? undefined : Number(host) });
+    } catch (e) {
+      await dialogs.alert({ title: "Could not acknowledge the alerts", message: errorMessage(e) });
+    }
     load();
   };
   // Hand the action to the page header, and take it back on unmount so it can't
@@ -612,13 +630,22 @@ export function Rules() {
 
   const dialogs = useDialogs();
   const fileRef = useRef<HTMLInputElement>(null);
+  const blocked = useInstanceWideBlocked("alerts");
   const toggle = async (r: AlertRule) => {
-    await api.toggleAlertRule(r.id, !r.enabled);
+    try {
+      await api.toggleAlertRule(r.id, !r.enabled);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not change the rule", message: errorMessage(e) });
+    }
     load();
   };
   const del = async (r: AlertRule) => {
     if (!(await dialogs.confirm({ title: "Delete alert rule", message: <>Delete the rule <code className="font-mono text-text">{r.name}</code>?</>, danger: true, confirmLabel: "Delete" }))) return;
-    await api.deleteAlertRule(r.id);
+    try {
+      await api.deleteAlertRule(r.id);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not delete the rule", message: errorMessage(e) });
+    }
     load();
   };
 
@@ -664,18 +691,20 @@ export function Rules() {
         <button className="btn-ghost" onClick={() => triggerDownload(api.exportAlertRulesUrl())} disabled={rules.length === 0} title="Download all rules as JSON">
           <Download className="h-4 w-4" /> Export
         </button>
-        <button className="btn-ghost" onClick={() => fileRef.current?.click()} title="Import rules from a JSON file">
+        <button className="btn-ghost disabled:opacity-40" disabled={blocked} onClick={() => fileRef.current?.click()} title={blocked ? instanceWideReason("alerts") : "Import rules from a JSON file"}>
           <Upload className="h-4 w-4" /> Import
         </button>
-        <button className="btn-primary" onClick={() => { setEditing(null); setShowForm((v) => !v); }}>
+        <button className="btn-primary disabled:opacity-40" disabled={blocked} title={blocked ? instanceWideReason("alerts") : undefined} onClick={() => { setEditing(null); setShowForm((v) => !v); }}>
           <Plus className="h-4 w-4" /> New rule
         </button>
       </div>
+      {blocked && <InstanceWideNotice section="alerts" />}
       {(showForm || editing) && (
         <RuleForm
           key={editing?.id ?? "new"}
           hooks={hooks}
           existing={editing}
+          viewOnly={blocked && editing != null}
           onDone={() => { setShowForm(false); setEditing(null); load(); }}
         />
       )}
@@ -704,14 +733,14 @@ export function Rules() {
                   <td className="px-4 py-2.5"><span className={clsx("text-xs px-2 py-0.5 rounded-md capitalize", sevBadge[r.severity])}>{r.severity}</span></td>
                   <td className="px-4 py-2.5 font-mono text-[11px] text-muted max-w-[220px] truncate">{r.config}</td>
                   <td className="px-4 py-2.5 text-center">
-                    <button onClick={() => toggle(r)} className={clsx("relative w-9 h-5 rounded-full transition-colors", r.enabled ? "bg-accent" : "bg-border")}>
+                    <button {...gated(blocked, "alerts", r.enabled ? "Disable" : "Enable")} onClick={() => toggle(r)} className={clsx("relative w-9 h-5 rounded-full transition-colors disabled:opacity-40", r.enabled ? "bg-accent" : "bg-border")}>
                       <span className={clsx("absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all", r.enabled ? "left-4" : "left-0.5")} />
                     </button>
                   </td>
                   <td className="px-4 py-2.5 text-right">
                     <div className="flex items-center justify-end gap-1">
-                      <button className="btn-ghost px-2 py-1" title="Edit" onClick={() => { setShowForm(false); setEditing(r); }}><Pencil className="h-4 w-4" /></button>
-                      <button className="btn-ghost px-2 py-1 text-danger" title="Delete" onClick={() => del(r)}><Trash2 className="h-4 w-4" /></button>
+                      <button className="btn-ghost px-2 py-1" title={blocked ? "View" : "Edit"} onClick={() => { setShowForm(false); setEditing(r); }}>{blocked ? <Eye className="h-4 w-4" /> : <Pencil className="h-4 w-4" />}</button>
+                      <button className="btn-ghost px-2 py-1 text-danger disabled:opacity-40" {...gated(blocked, "alerts", "Delete")} onClick={() => del(r)}><Trash2 className="h-4 w-4" /></button>
                     </div>
                   </td>
                 </tr>
@@ -724,7 +753,10 @@ export function Rules() {
   );
 }
 
-function RuleForm({ hooks, existing, onDone }: { hooks: Webhook[]; existing?: AlertRule | null; onDone: () => void }) {
+// viewOnly: an account that can't change instance-wide rules can still open
+// one to see how it is set up: text fields are read-only (their text can still
+// be selected and copied), choices are disabled, and Save is refused.
+function RuleForm({ hooks, existing, onDone, viewOnly = false }: { hooks: Webhook[]; existing?: AlertRule | null; onDone: () => void; viewOnly?: boolean }) {
   // Prefill from an existing rule when editing (config is a raw JSON string).
   const cfg: Record<string, unknown> = (() => { try { return existing ? JSON.parse(existing.config) : {}; } catch { return {}; } })();
   const [name, setName] = useState(existing?.name ?? "");
@@ -778,6 +810,7 @@ function RuleForm({ hooks, existing, onDone }: { hooks: Webhook[]; existing?: Al
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (viewOnly) return;
     setBusy(true);
     try {
       const body = {
@@ -798,11 +831,11 @@ function RuleForm({ hooks, existing, onDone }: { hooks: Webhook[]; existing?: Al
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div>
           <label className="label">Rule name</label>
-          <input className="input" value={name} onChange={(e) => setName(e.target.value)} required />
+          <input className="input" readOnly={viewOnly} value={name} onChange={(e) => setName(e.target.value)} required />
         </div>
         <div>
           <label className="label">Type</label>
-          <select className="input" value={type} onChange={(e) => setType(e.target.value as AlertType)}>
+          <select className="input" disabled={viewOnly} value={type} onChange={(e) => setType(e.target.value as AlertType)}>
             <option value="state">Container state</option>
             <option value="resource">Resource threshold</option>
             <option value="log">Log pattern</option>
@@ -812,7 +845,7 @@ function RuleForm({ hooks, existing, onDone }: { hooks: Webhook[]; existing?: Al
         </div>
         <div>
           <label className="label">Target (container name contains, blank = all)</label>
-          <input className="input" value={target} onChange={(e) => setTarget(e.target.value)} placeholder="*" />
+          <input className="input" readOnly={viewOnly} value={target} onChange={(e) => setTarget(e.target.value)} placeholder="*" />
         </div>
       </div>
 
@@ -825,6 +858,7 @@ function RuleForm({ hooks, existing, onDone }: { hooks: Webhook[]; existing?: Al
               <button
                 key={ev.id}
                 type="button"
+                disabled={viewOnly}
                 onClick={() =>
                   setEvents((prev) => {
                     const n = new Set(prev);
@@ -844,7 +878,7 @@ function RuleForm({ hooks, existing, onDone }: { hooks: Webhook[]; existing?: Al
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
           <div>
             <label className="label">Metric</label>
-            <select className="input" value={metric} onChange={(e) => setMetric(e.target.value as Metric)}>
+            <select className="input" disabled={viewOnly} value={metric} onChange={(e) => setMetric(e.target.value as Metric)}>
               <option value="cpu">CPU % (of one core)</option>
               <option value="cpu_total">CPU % (of all cores)</option>
               <option value="mem">Memory % (of container limit)</option>
@@ -863,18 +897,18 @@ function RuleForm({ hooks, existing, onDone }: { hooks: Webhook[]; existing?: Al
           </div>
           <div>
             <label className="label">Operator</label>
-            <select className="input" value={op} onChange={(e) => setOp(e.target.value as ">" | "<")}>
+            <select className="input" disabled={viewOnly} value={op} onChange={(e) => setOp(e.target.value as ">" | "<")}>
               <option value=">">above</option>
               <option value="<">below</option>
             </select>
           </div>
           <div>
             <label className="label">{isRateMetric(metric) ? "Threshold (MiB/s)" : "Threshold %"}</label>
-            <input className="input" type="number" value={threshold} onChange={(e) => setThreshold(+e.target.value)} />
+            <input className="input" readOnly={viewOnly} type="number" value={threshold} onChange={(e) => setThreshold(+e.target.value)} />
           </div>
           <div>
             <label className="label">For (seconds)</label>
-            <input className="input" type="number" value={duration} onChange={(e) => setDuration(+e.target.value)} />
+            <input className="input" readOnly={viewOnly} type="number" value={duration} onChange={(e) => setDuration(+e.target.value)} />
           </div>
         </div>
       )}
@@ -882,10 +916,10 @@ function RuleForm({ hooks, existing, onDone }: { hooks: Webhook[]; existing?: Al
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
           <div>
             <label className="label">Pattern</label>
-            <input className="input" value={pattern} onChange={(e) => setPattern(e.target.value)} placeholder="ERROR | panic | OOM" required />
+            <input className="input" readOnly={viewOnly} value={pattern} onChange={(e) => setPattern(e.target.value)} placeholder="ERROR | panic | OOM" required />
           </div>
           <label className="flex items-center gap-2 text-sm pb-2">
-            <input type="checkbox" checked={isRegex} onChange={(e) => setIsRegex(e.target.checked)} />
+            <input type="checkbox" disabled={viewOnly} checked={isRegex} onChange={(e) => setIsRegex(e.target.checked)} />
             Treat as regular expression
           </label>
         </div>
@@ -894,11 +928,11 @@ function RuleForm({ hooks, existing, onDone }: { hooks: Webhook[]; existing?: Al
         <div className="grid grid-cols-2 gap-4">
           <div>
             <label className="label">Restarts</label>
-            <input className="input" type="number" value={count} onChange={(e) => setCount(+e.target.value)} />
+            <input className="input" readOnly={viewOnly} type="number" value={count} onChange={(e) => setCount(+e.target.value)} />
           </div>
           <div>
             <label className="label">Within (seconds)</label>
-            <input className="input" type="number" value={windowSec} onChange={(e) => setWindowSec(+e.target.value)} />
+            <input className="input" readOnly={viewOnly} type="number" value={windowSec} onChange={(e) => setWindowSec(+e.target.value)} />
           </div>
         </div>
       )}
@@ -907,18 +941,18 @@ function RuleForm({ hooks, existing, onDone }: { hooks: Webhook[]; existing?: Al
           <div className="grid grid-cols-3 gap-4">
             <div>
               <label className="label">Metric</label>
-              <select className="input" value={netMetric} onChange={(e) => setNetMetric(e.target.value as "netdrops" | "neterrors")}>
+              <select className="input" disabled={viewOnly} value={netMetric} onChange={(e) => setNetMetric(e.target.value as "netdrops" | "neterrors")}>
                 <option value="netdrops">Dropped packets</option>
                 <option value="neterrors">Interface errors</option>
               </select>
             </div>
             <div>
               <label className="label">Increase by at least</label>
-              <input className="input" type="number" value={netThreshold} onChange={(e) => setNetThreshold(+e.target.value)} />
+              <input className="input" readOnly={viewOnly} type="number" value={netThreshold} onChange={(e) => setNetThreshold(+e.target.value)} />
             </div>
             <div>
               <label className="label">Within (seconds)</label>
-              <input className="input" type="number" value={netWindowSec} onChange={(e) => setNetWindowSec(+e.target.value)} />
+              <input className="input" readOnly={viewOnly} type="number" value={netWindowSec} onChange={(e) => setNetWindowSec(+e.target.value)} />
             </div>
           </div>
           <span className="block text-xs text-muted mt-1">
@@ -931,7 +965,7 @@ function RuleForm({ hooks, existing, onDone }: { hooks: Webhook[]; existing?: Al
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div>
           <label className="label">Severity</label>
-          <select className="input" value={severity} onChange={(e) => setSeverity(e.target.value as Severity)}>
+          <select className="input" disabled={viewOnly} value={severity} onChange={(e) => setSeverity(e.target.value as Severity)}>
             <option value="info">Info</option>
             <option value="warning">Warning</option>
             <option value="critical">Critical</option>
@@ -939,7 +973,7 @@ function RuleForm({ hooks, existing, onDone }: { hooks: Webhook[]; existing?: Al
         </div>
         <div>
           <label className="label">Webhook (optional)</label>
-          <select className="input" value={webhookId ?? ""} onChange={(e) => setWebhookId(e.target.value ? +e.target.value : null)}>
+          <select className="input" disabled={viewOnly} value={webhookId ?? ""} onChange={(e) => setWebhookId(e.target.value ? +e.target.value : null)}>
             <option value="">— none —</option>
             {hooks.map((h) => (
               <option key={h.id} value={h.id}>{h.name}</option>
@@ -948,12 +982,12 @@ function RuleForm({ hooks, existing, onDone }: { hooks: Webhook[]; existing?: Al
         </div>
         <div>
           <label className="label">Cooldown (seconds)</label>
-          <input className="input" type="number" value={cooldown} onChange={(e) => setCooldown(+e.target.value)} />
+          <input className="input" readOnly={viewOnly} type="number" value={cooldown} onChange={(e) => setCooldown(+e.target.value)} />
         </div>
       </div>
 
       <label className="flex items-center gap-2 text-sm">
-        <input type="checkbox" checked={email} onChange={(e) => {
+        <input type="checkbox" disabled={viewOnly} checked={email} onChange={(e) => {
           setEmail(e.target.checked);
           // Prefill on first enable only — never overwrite what the user typed.
           if (e.target.checked && !emails.trim() && me?.email) setEmails(me.email);
@@ -963,7 +997,7 @@ function RuleForm({ hooks, existing, onDone }: { hooks: Webhook[]; existing?: Al
       {email && (
         <label className="block">
           <span className="label">Recipients</span>
-          <input className="input" value={emails} onChange={(e) => setEmails(e.target.value)}
+          <input className="input" readOnly={viewOnly} value={emails} onChange={(e) => setEmails(e.target.value)}
             placeholder="ops@example.com, oncall@example.com" />
           <span className="block text-xs text-muted mt-1">
             {me?.email
@@ -974,8 +1008,9 @@ function RuleForm({ hooks, existing, onDone }: { hooks: Webhook[]; existing?: Al
       )}
 
       <div className="flex justify-end gap-2">
-        <button type="button" className="btn-ghost" onClick={onDone}>Cancel</button>
-        <button className="btn-primary" disabled={busy}>{busy ? "Saving…" : existing ? "Save changes" : "Create rule"}</button>
+        {viewOnly && <span className="text-xs text-muted mr-auto self-center" role="note">{instanceWideReason("alerts")}</span>}
+        <button type="button" className="btn-ghost" onClick={onDone}>{viewOnly ? "Close" : "Cancel"}</button>
+        <button className="btn-primary disabled:opacity-40" disabled={busy || viewOnly} title={viewOnly ? instanceWideReason("alerts") : undefined}>{busy ? "Saving…" : existing ? "Save changes" : "Create rule"}</button>
       </div>
     </form>
   );
@@ -999,7 +1034,11 @@ export function Webhooks() {
   const dialogs = useDialogs();
   const del = async (h: Webhook) => {
     if (!(await dialogs.confirm({ title: "Delete webhook", message: <>Delete the webhook <code className="font-mono text-text">{h.name}</code>?</>, danger: true, confirmLabel: "Delete" }))) return;
-    await api.deleteWebhook(h.id);
+    try {
+      await api.deleteWebhook(h.id);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not delete the webhook", message: errorMessage(e) });
+    }
     load();
   };
 
@@ -1295,7 +1334,11 @@ export function MaintenanceWindows() {
       message: <>Stop silencing <code className="font-mono text-text">{w.name}</code> now? Alerts covered by it will start paging again immediately.</>,
       confirmLabel: "End now",
     }))) return;
-    await api.endMaintenanceWindow(w.id);
+    try {
+      await api.endMaintenanceWindow(w.id);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not end the maintenance window", message: errorMessage(e) });
+    }
     load();
   };
   const del = async (w: MaintenanceWindow) => {
@@ -1304,7 +1347,11 @@ export function MaintenanceWindows() {
       message: <>Delete <code className="font-mono text-text">{w.name}</code>? This does not undo any silencing that already happened.</>,
       danger: true, confirmLabel: "Delete",
     }))) return;
-    await api.deleteMaintenanceWindow(w.id);
+    try {
+      await api.deleteMaintenanceWindow(w.id);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not delete the maintenance window", message: errorMessage(e) });
+    }
     load();
   };
 

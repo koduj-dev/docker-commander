@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Loader2, MinusCircle, RefreshCw, Stethoscope, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Clock, Loader2, MinusCircle, RefreshCw, Stethoscope, XCircle } from "lucide-react";
 import { api } from "../lib/api";
 import type { CheckResult, CheckStatus, DiagnosticsReport, InstanceDiagnostics } from "../lib/types";
 import { useAuth } from "../auth/AuthContext";
@@ -37,14 +37,24 @@ function countByStatus(checks: CheckResult[]): Record<CheckStatus, number> {
 // KPIStrip is the "3 of 7 OK" at-a-glance summary the page opens with, so the
 // overall health is visible without reading a single check — the counts
 // themselves link nowhere, this is a summary, not a filter.
-function KPIStrip({ checks }: { checks: CheckResult[] }) {
+//
+// The fifth tile is when the checks last ran. A rerun whose results match the
+// last one used to change nothing on screen, so "Run diagnostics" looked like
+// it did nothing; the time moving is the proof that it ran.
+function KPIStrip({ checks, lastCheck }: { checks: CheckResult[]; lastCheck: Date | null }) {
   const counts = countByStatus(checks);
   return (
-    <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+    <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
       <StatCard icon={<CheckCircle2 className="h-5 w-5 text-ok" />} label="OK" value={`${counts.ok} of ${checks.length}`} />
       <StatCard icon={<AlertTriangle className="h-5 w-5 text-warn" />} label="Warnings" value={counts.warn} />
       <StatCard icon={<XCircle className="h-5 w-5 text-danger" />} label="Failed" value={counts.fail} />
       <StatCard icon={<MinusCircle className="h-5 w-5 text-muted" />} label="Skipped" value={counts.skipped} />
+      <StatCard
+        icon={<Clock className="h-5 w-5 text-accent" />}
+        label="Last check"
+        value={<span data-testid="last-check">{lastCheck ? lastCheck.toLocaleTimeString() : "—"}</span>}
+        sub={lastCheck ? lastCheck.toLocaleDateString() : undefined}
+      />
     </div>
   );
 }
@@ -125,6 +135,23 @@ function CheckGroup({ title, checks, error }: { title: string; checks?: CheckRes
   );
 }
 
+// lastCheckTime is the newest generatedAt among the reports that loaded: the
+// host report and, for an admin, the instance one. null when neither has a
+// readable time.
+export function lastCheckTime(...reports: ({ generatedAt: string } | null | undefined)[]): Date | null {
+  let newest: number | null = null;
+  for (const r of reports) {
+    const t = r ? Date.parse(r.generatedAt) : NaN;
+    if (!Number.isNaN(t) && (newest == null || t > newest)) newest = t;
+  }
+  return newest == null ? null : new Date(newest);
+}
+
+// A run often finishes in a few milliseconds, too fast for the button's spinner
+// to be seen at all: it stays up at least this long, so a click visibly does
+// something even when the results come back the same.
+export const MIN_BUSY_MS = 600;
+
 export function Troubleshooting() {
   // The instance checks name the binary, the service user and local paths:
   // admin only, like the update banner. Others never request them.
@@ -136,6 +163,7 @@ export function Troubleshooting() {
   const [instanceError, setInstanceError] = useState<string | null>(null);
 
   const run = useCallback(() => {
+    const started = Date.now();
     setBusy(true);
     setError(null);
     setInstanceError(null);
@@ -150,7 +178,11 @@ export function Troubleshooting() {
           .then(setInstance)
           .catch((e) => setInstanceError(message(e, "could not run diagnostics")))
       : Promise.resolve();
-    Promise.allSettled([host, self]).finally(() => setBusy(false));
+    Promise.allSettled([host, self]).finally(() => {
+      const left = MIN_BUSY_MS - (Date.now() - started);
+      if (left > 0) setTimeout(() => setBusy(false), left);
+      else setBusy(false);
+    });
   }, [isAdmin]);
 
   useEffect(() => {
@@ -166,8 +198,8 @@ export function Troubleshooting() {
       <PageHeader
         title="Troubleshooting"
         actions={
-          <button className="btn-primary px-3 py-1.5 text-sm disabled:opacity-40" disabled={busy} onClick={run}>
-            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} Run diagnostics
+          <button className="btn-primary px-3 py-1.5 text-sm disabled:opacity-40" disabled={busy} aria-busy={busy} onClick={run}>
+            {busy ? <Loader2 className="h-4 w-4 animate-spin" data-testid="run-spinner" /> : <RefreshCw className="h-4 w-4" />} Run diagnostics
           </button>
         }
       />
@@ -184,7 +216,7 @@ export function Troubleshooting() {
           />
         ) : loaded ? (
           <>
-            <KPIStrip checks={allChecks} />
+            <KPIStrip checks={allChecks} lastCheck={lastCheckTime(report, instance)} />
             {isAdmin ? (
               <div className="space-y-5">
                 <CheckGroup title="Docker Commander" checks={instance?.checks} error={instanceError} />

@@ -6,7 +6,7 @@ import { describePasskeyError, passkeysSupported, usePasskey } from "../lib/weba
 
 // Two-step login: password, then (if enabled) a TOTP code.
 export function Login() {
-  const { refresh } = useAuth();
+  const { refresh, sessionEnded } = useAuth();
   const [step, setStep] = useState<"password" | "2fa">("password");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -199,6 +199,11 @@ export function Login() {
   return (
     <AuthShell title="Sign in" subtitle="Welcome back. Sign in to continue.">
       <form onSubmit={submitPassword} className="space-y-4">
+        {sessionEnded && (
+          <div role="status" className="text-sm text-warn border border-warn/30 bg-warn/5 rounded-md px-3 py-2">
+            Your session has ended — it expired or was signed out from another device. Sign in again to continue.
+          </div>
+        )}
         <div>
           <label className="label" htmlFor="login-username">Username</label>
           <input

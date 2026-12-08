@@ -90,8 +90,13 @@ import is admin only).
 
 The host keeps its id, so its projects stay attached. Deleting it works too.
 The host list in the API carries the reason as `quarantine`. The Hosts page
-doesn't show the quarantine or offer this edit yet; for now it's done through
-the API.
+shows it as a **quarantined** badge on the host card, with the reason. An admin
+fixes a TCP host with **Edit connection** (the pencil on its card), which sends
+`PATCH /api/hosts/{id}` with the changed fields only. Stored TLS material is
+never shown, so an empty certificate or key field keeps the stored value, and an
+address the host list shows redacted isn't prefilled. The server's validation
+message appears in the form. If a save doesn't lift the quarantine, the form says
+so and shows the reason that still applies.
 
 Editing a host's connection settings is possible for TCP hosts only (an SSH
 host's trusted key belongs to its address) and is **admin only**: the host keeps
@@ -264,8 +269,13 @@ and your browser remembers the choice.
 | **Info** (i) | Hardware, OS and engine: hostname, CPUs, memory, architecture, OS, OS type and version, kernel, Docker version, storage and logging drivers, cgroup, live restore, root dir, container and image counts. |
 | **Test** | Probes the host, with a short timeout so an unreachable one fails fast. Reports the Docker version and running count, or the connection or host-key problem. |
 | **Power** | Disables or enables the host (remote hosts only). |
+| **Edit connection** (pencil) | Changes a TCP host's address and TLS material (admin only), with the rules under [Common tasks](#common-tasks). |
 | **Delete** | Removes the host (remote hosts only). |
 | **Alert email** | Per-host alert recipient. |
+
+A quarantined host shows a **quarantined** badge and the reason on its card.
+**Add host** needs write access to Hosts on every host, since a new host is
+added for everyone; for an account with less it is disabled.
 
 **Docker Desktop:** the engine runs in a Linux VM, so the info describes that VM,
 not the Windows or macOS machine. The Docker API can't see the real OS. The

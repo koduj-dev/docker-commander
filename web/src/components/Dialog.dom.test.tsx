@@ -60,3 +60,28 @@ describe("DialogProvider — backdrop click does not escape to an ancestor", () 
     expect(parentOnClick.calls).toBe(0);
   });
 });
+
+// #400: opening a second dialog while one was up overwrote it, and the first
+// caller's await never returned.
+describe("DialogProvider — a second dialog", () => {
+  it("settles the first one as dismissed instead of leaving it hanging", async () => {
+    let api: ReturnType<typeof useDialogs> | null = null;
+    function Grab() { api = useDialogs(); return null; }
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => { root!.render(<DialogProvider><Grab /></DialogProvider>); });
+
+    let first: boolean | undefined;
+    let second: boolean | undefined;
+    await act(async () => { void api!.confirm({ title: "First?" }).then((v) => { first = v; }); });
+    await act(async () => { void api!.confirm({ title: "Second?" }).then((v) => { second = v; }); });
+    expect(first).toBe(false);
+    expect(container.textContent).toContain("Second?");
+    expect(container.textContent).not.toContain("First?");
+
+    const ok = [...container.querySelectorAll("form button")].find((b) => b.textContent?.trim() === "Confirm") as HTMLButtonElement;
+    await act(async () => ok.click());
+    expect(second).toBe(true);
+  });
+});

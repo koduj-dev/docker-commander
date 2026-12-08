@@ -146,6 +146,10 @@ export function Logs() {
         if (f.type === "log") {
           const l = f.data as LogLine;
           buf.current.push({ containerId: id, source: name, color, stream: l.stream, level: detectLevel(l.message), timestamp: l.timestamp, t: parseTs(l.timestamp), message: l.message });
+        } else if (f.type === "reset") {
+          // Reconnected: this source's tail is about to arrive again (#393).
+          buf.current = buf.current.filter((e) => e.containerId !== id);
+          setEntries((prev) => prev.filter((e) => e.containerId !== id));
         }
       });
     }

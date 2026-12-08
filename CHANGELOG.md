@@ -65,8 +65,35 @@ All notable changes to Docker Commander are documented here. The format follows
   templates, service blocks, compose fragments, registries, adding a host) need
   write on every host (GHSA-q958-wv77-w8v9, GHSA-8p2j-cx9q-w3xj).
 
+### Added
+
+- **Quarantined hosts are visible on the Hosts page**, with a badge and the
+  reason, and an admin can fix a TCP host there: **Edit connection** changes
+  its address and TLS certificate, client certificate and key (an empty field
+  keeps the stored one, which is never shown). The server's validation message
+  appears in the form, and a save that does not lift the quarantine says so.
+- **Troubleshooting shows when the checks last ran**, as a fifth tile, and the
+  **Run diagnostics** button keeps its spinner long enough to be seen, so a
+  rerun with the same results no longer looks like it did nothing.
+
 ### Changed
 
+- **The UI follows per-host write access.** Downloads that need write
+  (export, file downloads, image save) appear only where the account can write
+  on the host being viewed (the local host counts as local whichever way it
+  is selected), Profile → Access says where a write applies ("change on local
+  + 1 host, view elsewhere", "change on the local host only"), and every
+  control that changes a record applying to every host is disabled with an
+  explanation for an account that can't write it on every host: creating,
+  editing, toggling, duplicating, renaming and deleting registries, alert
+  rules (and importing them), log parsing rules, presets, service blocks and
+  shared definitions (also from the New project builder and "Save as preset"
+  in the editor), and adding a host. Presets, service blocks, shared
+  definitions and alert rules open read-only instead, saying why.
+- **Moving a project that allows host paths** explains, before saving, that
+  keeping the setting needs write access to Hosts on the new host, and the
+  refusal says to untick "Allow host paths" or ask an admin. Moving a project
+  to the local daemon turns the setting off instead of asking for that access.
 - Routine Go, npm and GitHub Actions dependency updates, among them the Docker
   client (moby API 1.57), the MCP Go SDK 1.9 and SQLite 1.64. The Topology
   graph moves to React Flow 13; it keeps its dark theme and the same fit
@@ -161,6 +188,44 @@ All notable changes to Docker Commander are documented here. The format follows
   now follow the newest `vX.Y.Z`, even when releases land close together, and
   `latest`/`X.Y` only ever point at an image the release has signed. A new
   **Publish** workflow does this after every release (#396).
+- **Failed actions say so.** Start, Stop and Restart of a container (list and
+  detail, and bulk actions) show the server's error, e.g. "port is already
+  allocated", and so does a failed "Ack all" of alerts or image build. A failed
+  Stop/Restart/Remove of a stack, which the server reports as `{ok:false}`, and
+  a busy stack (409) show an error instead of looking successful. Delete,
+  revoke and toggle actions on Hosts, Registries, Backup jobs, MCP tokens,
+  sessions and OAuth clients, alert rules, webhooks, maintenance windows, log
+  parsing rules and Users report a failure instead of looking done (#391).
+- **Project Down asks first.** The Down button in the project list and in the
+  editor runs `docker compose down`, which removes every container and network
+  of the project; it now asks for confirmation like every other removal
+  (#392).
+- **Log lines no longer appear twice after a reconnect.** When the live
+  connection came back (a restart, a proxy timeout, a laptop waking up) the
+  last 300 lines of a container's logs, or 100 per container in Logs, were
+  added again, and a subscription made while disconnected was sent twice
+  (#393).
+- **An ended session goes back to the sign-in screen.** When the session
+  expires or is signed out from another device, the first refused request
+  signs the tab out, with a note saying why, instead of pages showing empty
+  lists and actions failing silently. An open dialog is closed and none opens
+  over the sign-in screen (the refused action's own error included), the live
+  connection stops retrying until the next sign-in (also after signing out,
+  and without a second connection when signing straight back in), the host
+  chosen in the sidebar is forgotten along with the host list, and an image
+  build refused for a lost session signs out too (#394).
+- **The host switcher and the pages agree on the host.** When nothing usable
+  was stored, the switcher showed a fallback (the first host, for an account
+  that can't see the local one; or the local host, in place of a disabled one)
+  while pages asked the local host or the stored one, and were refused. The
+  host it shows is now the one pages use.
+- **Typing while a file saves is kept.** In the project and template editors,
+  text typed while Save was in flight was replaced by the saved copy, also
+  when it was typed back to the original text (#398).
+- The alert feed ignores a slow answer for filters that have since changed,
+  and opening a second confirmation dialog while one is open closes the first
+  as cancelled instead of leaving it waiting forever (#400).
+
 
 ## [1.7.4] — 2026-11-16
 

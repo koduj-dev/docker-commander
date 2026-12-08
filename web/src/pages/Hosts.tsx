@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
-import { Plus, Trash2, Server, CheckCircle2, XCircle, Loader2, ShieldAlert, ShieldCheck, KeyRound, Info, Power, PowerOff } from "lucide-react";
+import { Plus, Trash2, Server, CheckCircle2, XCircle, Loader2, ShieldAlert, ShieldCheck, KeyRound, Info, Power, PowerOff, Pencil, Save, X, Ban } from "lucide-react";
 import clsx from "clsx";
 import { api } from "../lib/api";
-import type { Host } from "../lib/types";
+import type { Host, HostConnectionEdit } from "../lib/types";
+import { useAuth } from "../auth/AuthContext";
+import { useCanWriteAllHosts } from "../auth/access";
 import { PageHeader } from "../layout/Shell";
 import { EmptyState, Spinner } from "../components/ui";
 import { HostDetailModal } from "../components/HostDetailModal";
 import { useDialogs } from "../components/Dialog";
+import { errorMessage } from "../lib/errors";
 
 type TestResult = {
   ok: boolean;
@@ -24,7 +27,14 @@ export function Hosts() {
   const [trusting, setTrusting] = useState<Record<number, boolean>>({});
   const [showForm, setShowForm] = useState(false);
   const [detail, setDetail] = useState<Host | null>(null);
+  const [editing, setEditing] = useState<Host | null>(null);
   const dialogs = useDialogs();
+  const { user } = useAuth();
+  // Connection edits are admin-only on the server (repointing a host moves
+  // every project and deploy secret on it); adding a host needs Hosts write on
+  // every host (instance-wide). Offer neither where it would only be refused.
+  const isAdmin = user?.role === "admin";
+  const addBlocked = useCanWriteAllHosts("hosts") === false;
 
   const load = useCallback(() => {
     api.hosts().then(setHosts).catch(() => setHosts([]));
@@ -74,7 +84,11 @@ export function Hosts() {
 
   const del = async (h: Host) => {
     if (!(await dialogs.confirm({ title: "Delete host", message: <>Remove the host <code className="font-mono text-text">{h.name}</code>? (Its containers aren't touched — only this connection.)</>, danger: true, confirmLabel: "Delete" }))) return;
-    await api.deleteHost(h.id);
+    try {
+      await api.deleteHost(h.id);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not delete the host", message: errorMessage(e) });
+    }
     load();
   };
 
@@ -92,7 +106,7 @@ export function Hosts() {
 
   return (
     <>
-      <PageHeader title="Hosts" actions={<button className="btn-primary" onClick={() => setShowForm((v) => !v)}><Plus className="h-4 w-4" /> Add host</button>} />
+      <PageHeader title="Hosts" actions={<button className="btn-primary disabled:opacity-40" disabled={addBlocked} title={addBlocked ? 'Adding a host affects every host, so it needs write access to "Hosts" on every host.' : undefined} onClick={() => setShowForm((v) => !v)}><Plus className="h-4 w-4" /> Add host</button>} />
       <div className="p-6 space-y-4">
         {showForm && <HostForm onDone={() => { setShowForm(false); load(); }} />}
         {hosts.length === 0 ? (
@@ -109,7 +123,12 @@ export function Hosts() {
                         <Server className={`h-4 w-4 ${h.disabled ? "text-muted" : "text-accent"}`} /> {h.name}
                         <span className="text-xs bg-panel2 rounded-sm px-1.5 py-0.5 text-muted">{h.kind}</span>
                         {h.disabled && <span className="text-xs bg-warn/15 text-warn rounded-sm px-1.5 py-0.5">disabled</span>}
-                        {!h.disabled && h.reachable === false && (
+                        {h.quarantine && (
+                          <span className="text-xs bg-danger/15 text-danger rounded-sm px-1.5 py-0.5 flex items-center gap-1" title="Nothing connects to this host until its connection settings are fixed">
+                            <Ban className="h-3 w-3" /> quarantined
+                          </span>
+                        )}
+                        {!h.disabled && !h.quarantine && h.reachable === false && (
                           <span className="text-xs bg-danger/15 text-danger rounded-sm px-1.5 py-0.5 flex items-center gap-1" title={h.unreachableSince ? `unreachable since ${new Date(h.unreachableSince).toLocaleString()}` : "the monitor can't reach this host's Docker daemon"}>
                             <span className="h-1.5 w-1.5 rounded-full bg-danger inline-block" /> unreachable
                           </span>
@@ -125,11 +144,25 @@ export function Hosts() {
                           {h.disabled ? <Power className="h-4 w-4 text-ok" /> : <PowerOff className="h-4 w-4" />}
                         </button>
                       )}
+                      {isAdmin && h.kind === "tcp" && (
+                        <button className="btn-ghost px-2 py-1" title="Edit connection (address and TLS)" onClick={() => setEditing(h)}><Pencil className="h-4 w-4" /></button>
+                      )}
                       {h.kind !== "local" && (
                         <button className="btn-ghost px-2 py-1 text-danger" title="Delete" onClick={() => del(h)}><Trash2 className="h-4 w-4" /></button>
                       )}
                     </div>
                   </div>
+                  {h.quarantine && (
+                    <div className="mt-3 rounded-md border border-danger/40 bg-danger/10 p-2.5 text-xs space-y-1" role="alert">
+                      <div className="flex items-center gap-1.5 text-danger font-medium"><ShieldAlert className="h-3.5 w-3.5" /> Quarantined — nothing connects to this host</div>
+                      <div className="text-muted break-words">{h.quarantine}</div>
+                      <div className="text-muted">
+                        {isAdmin && h.kind === "tcp"
+                          ? <>Fix it with <button className="underline text-text" onClick={() => setEditing(h)}>Edit connection</button>.</>
+                          : "An admin lifts it by fixing the host's connection settings."}
+                      </div>
+                    </div>
+                  )}
                   <HostAlertEmail host={h} onSaved={load} />
                   {t === "loading" ? (
                     <div className="mt-3 text-xs flex items-center gap-1.5 text-muted">
@@ -195,6 +228,7 @@ export function Hosts() {
         </p>
       </div>
       {detail && <HostDetailModal host={detail} onClose={() => setDetail(null)} />}
+      {editing && <EditConnectionModal host={editing} onClose={() => setEditing(null)} onSaved={load} />}
     </>
   );
 }
@@ -203,10 +237,13 @@ export function Hosts() {
 function HostAlertEmail({ host, onSaved }: { host: Host; onSaved: () => void }) {
   const [value, setValue] = useState(host.alertEmail ?? "");
   const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
   const dirty = value !== (host.alertEmail ?? "");
   const save = async () => {
-    setBusy(true);
-    try { await api.updateHostAlertEmail(host.id, value.trim()); onSaved(); } finally { setBusy(false); }
+    setBusy(true); setErr("");
+    try { await api.updateHostAlertEmail(host.id, value.trim()); onSaved(); }
+    catch (e) { setErr(errorMessage(e, "could not save")); }
+    finally { setBusy(false); }
   };
   return (
     <div className="mt-3 flex items-center gap-2">
@@ -218,6 +255,112 @@ function HostAlertEmail({ host, onSaved }: { host: Host; onSaved: () => void }) 
         placeholder="(use global SMTP recipient)"
       />
       {dirty && <button className="btn-primary px-2 py-1 text-xs" disabled={busy} onClick={save}>{busy ? "…" : "Save"}</button>}
+      {err && <span className="text-xs text-danger" role="alert">{err}</span>}
+    </div>
+  );
+}
+
+// shownAddressIsReal says whether the address the host list shows is the stored
+// one. The list redacts what may be a secret (a user:password, a query string),
+// and a redacted address must not be offered as the starting value: saving it
+// unchanged would write the placeholder over the real address.
+export function shownAddressIsReal(address: string): boolean {
+  return !address.includes("<redacted>") && !address.includes("?…");
+}
+
+// connectionEdit builds the PATCH body: only what the admin actually changed.
+// An unchanged address and an empty TLS field are left out, so they keep their
+// stored value (the server never sends TLS material back to prefill).
+export function connectionEdit(shown: string, address: string, tls: { tlsCa: string; tlsCert: string; tlsKey: string }): HostConnectionEdit {
+  const edit: HostConnectionEdit = {};
+  const a = address.trim();
+  if (a !== "" && a !== shown) edit.address = a;
+  if (tls.tlsCa.trim()) edit.tlsCa = tls.tlsCa;
+  if (tls.tlsCert.trim()) edit.tlsCert = tls.tlsCert;
+  if (tls.tlsKey.trim()) edit.tlsKey = tls.tlsKey;
+  return edit;
+}
+
+// EditConnectionModal changes a tcp host's address and TLS material (admin).
+// The server validates everything in one transaction and answers whether the
+// edit lifted a quarantine; a refusal is shown in place, with what was typed
+// kept for another try.
+function EditConnectionModal({ host, onClose, onSaved }: { host: Host; onClose: () => void; onSaved: () => void }) {
+  const shownReal = shownAddressIsReal(host.address);
+  const [address, setAddress] = useState(shownReal ? host.address : "");
+  const [tlsCa, setTlsCa] = useState("");
+  const [tlsCert, setTlsCert] = useState("");
+  const [tlsKey, setTlsKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  // After a save that did not lift the quarantine: the reason still in force.
+  const [still, setStill] = useState("");
+
+  const edit = connectionEdit(shownReal ? host.address : "", address, { tlsCa, tlsCert, tlsKey });
+  const nothing = Object.keys(edit).length === 0;
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (nothing) return;
+    setBusy(true); setErr(""); setStill("");
+    try {
+      const r = await api.updateHostConnection(host.id, edit);
+      onSaved();
+      if (r.quarantine) setStill(r.quarantine);
+      else onClose();
+    } catch (e2) {
+      setErr(errorMessage(e2, "could not save the connection"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-[55] bg-black/60 grid place-items-center p-6" onClick={onClose}>
+      <form className="card w-full max-w-3xl flex flex-col max-h-[88vh]" onClick={(e) => e.stopPropagation()} onSubmit={submit}>
+        <div className="flex items-center gap-3 p-4 border-b border-border">
+          <Pencil className="h-4 w-4 text-accent" /><div className="font-medium">Edit connection — {host.name}</div>
+          <button type="button" className="btn-ghost px-2 py-1.5 ml-auto" onClick={onClose} aria-label="Close"><X className="h-4 w-4" /></button>
+        </div>
+        <div className="p-4 space-y-3 overflow-y-auto">
+          {host.quarantine && (
+            <div className="rounded-md border border-danger/40 bg-danger/10 p-2.5 text-xs text-muted">
+              <span className="text-danger font-medium">Quarantined: </span>{host.quarantine}
+            </div>
+          )}
+          <div>
+            <label className="label" htmlFor="conn-address">Address</label>
+            <input id="conn-address" className="input font-mono" value={address} onChange={(e) => setAddress(e.target.value)} placeholder={shownReal ? "tcp://host:2376" : "the stored address is hidden — type the full new one, or leave empty to keep it"} />
+            <p className="text-[11px] text-muted mt-1">
+              <code>tcp://host:port</code> or <code>unix:///path/to.sock</code>. No user, password or query string.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {([["conn-ca", "CA cert", tlsCa, setTlsCa], ["conn-cert", "Client cert", tlsCert, setTlsCert], ["conn-key", "Client key", tlsKey, setTlsKey]] as const).map(([id, lbl, val, set]) => (
+              <div key={id}>
+                <label className="label" htmlFor={id}>{lbl} (PEM)</label>
+                <textarea id={id} className="input font-mono text-[10px] h-28" value={val} onChange={(e) => set(e.target.value)} placeholder="empty = keep the current one" />
+              </div>
+            ))}
+          </div>
+          <p className="text-[11px] text-muted">
+            Stored TLS material is never shown. The client certificate and key go together. Every project
+            on this host deploys to the new address from now on.
+          </p>
+          {err && <p className="text-sm text-danger whitespace-pre-line" role="alert">{err}</p>}
+          {still && (
+            <p className="text-sm text-warn" role="status">
+              Saved, but the host is still quarantined: {still}
+            </p>
+          )}
+        </div>
+        <div className="flex justify-end gap-2 p-4 border-t border-border">
+          <button type="button" className="btn-ghost px-3 py-1.5 text-sm" onClick={onClose}>{still ? "Close" : "Cancel"}</button>
+          <button className="btn-primary px-3 py-1.5 text-sm disabled:opacity-40" disabled={busy || nothing}>
+            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />} Save
+          </button>
+        </div>
+      </form>
     </div>
   );
 }
