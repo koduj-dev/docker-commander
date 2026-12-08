@@ -409,8 +409,15 @@ export function TemplateFilesModal({ template, viewOnly = false, onClose }: { te
       setActive((cur) => {
         const want = select ?? cur;
         const pick = fs.find((f) => !f.isDir && f.name === want) ?? fs.find((f) => f.name === "compose.yml") ?? fs.find((f) => !f.isDir);
+        // After a save, the open file may be gone (deleted in another tab):
+        // what was typed into it since the save started stays, under its own
+        // name, as an unsaved new file (the next Save recreates it); with
+        // nothing typed the fallback file opens with its own content — never
+        // with the vanished file's text, which Save would write over it.
+        const fellBack = !!afterSave && pick?.name !== cur;
+        if (fellBack && cur !== "" && typedSinceSave.current) return cur;
         if (pick) {
-          if (!afterSave) setDraft(pick.content ?? "");
+          if (!afterSave || fellBack) setDraft(pick.content ?? "");
           else if (pick.name === afterSave.name && !typedSinceSave.current) setDraft(pick.content ?? "");
         }
         return pick?.name ?? "";

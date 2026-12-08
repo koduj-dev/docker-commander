@@ -155,9 +155,11 @@ describe("Hosts: Add host needs Hosts write on every host", () => {
 
 describe("connection edit helpers", () => {
   it("never treats a redacted address as the real one", () => {
-    expect(shownAddressIsReal("tcp://10.0.0.4:2376")).toBe(true);
-    expect(shownAddressIsReal("<redacted>")).toBe(false);
-    expect(shownAddressIsReal("tcp://h:2376/x?…")).toBe(false);
+    expect(shownAddressIsReal({ address: "tcp://10.0.0.4:2376" })).toBe(true);
+    expect(shownAddressIsReal({ address: "<redacted>" })).toBe(false);
+    expect(shownAddressIsReal({ address: "tcp://h:2376/x?…" })).toBe(false);
+    // A dropped user@ leaves no marker: only the server's flag says so.
+    expect(shownAddressIsReal({ address: "tcp://docker.example:2376", addressRedacted: true })).toBe(false);
   });
 
   it("leaves out an unchanged address and empty TLS fields", () => {
@@ -165,5 +167,24 @@ describe("connection edit helpers", () => {
     expect(connectionEdit("tcp://h:2376", "tcp://h:2376", none)).toEqual({});
     expect(connectionEdit("tcp://h:2376", "  ", none)).toEqual({});
     expect(connectionEdit("tcp://h:2376", "tcp://h:2377", { ...none, tlsKey: "KEY" })).toEqual({ address: "tcp://h:2377", tlsKey: "KEY" });
+  });
+});
+
+// A legacy host stored as tcp://user@docker.example:2376 is listed as
+// tcp://docker.example:2376 — nothing in it says it was redacted. The corrected
+// address is exactly that, and the admin must be able to save it.
+describe("Edit connection of a host whose shown address was redacted", () => {
+  it("doesn't prefill it, and sends the shown address when typed", async () => {
+    const legacy: Host = { id: 7, name: "legacy", kind: "tcp", address: "tcp://docker.example:2376", addressRedacted: true, reachable: true, quarantine: "bad address" };
+    hosts.mockResolvedValue([legacy]);
+    updateHostConnection.mockResolvedValue({ lifted: true });
+    await render();
+    await act(async () => {});
+    await act(async () => editButton("legacy")!.click());
+    expect((container.querySelector("#conn-address") as HTMLInputElement).value).toBe("");
+    await act(async () => setField("conn-address", "tcp://docker.example:2376"));
+    expect(saveButton().disabled).toBe(false);
+    await act(async () => saveButton().click());
+    expect(updateHostConnection).toHaveBeenCalledWith(7, { address: "tcp://docker.example:2376" });
   });
 });

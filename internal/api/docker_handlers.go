@@ -60,7 +60,12 @@ func hostView(h store.Host, hh monitor.HostHealth, probed bool) map[string]any {
 	}
 	row := map[string]any{
 		"id": h.ID, "name": h.Name, "kind": h.Kind, "address": addr,
-		"alertEmail": h.AlertEmail, "disabled": h.Disabled,
+		// The shown address isn't the stored one. A dropped user@ leaves no
+		// marker in it, so the client can't tell on its own; with this flag
+		// the Edit connection form doesn't prefill it, and sends the address
+		// typed even when it equals the shown one.
+		"addressRedacted": addr != h.Address,
+		"alertEmail":      h.AlertEmail, "disabled": h.Disabled,
 		"reachable": true,
 	}
 	if h.Quarantine != "" {

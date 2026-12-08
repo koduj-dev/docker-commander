@@ -55,3 +55,27 @@ func TestHostView_RedactsLegacyCredentials(t *testing.T) {
 		t.Errorf("ssh address shown as %v, want the login kept", row["address"])
 	}
 }
+
+// addressRedacted tells the client the shown address isn't the stored one —
+// also when nothing in it says so (a dropped user@), so the Edit connection
+// form doesn't take it for the real address.
+func TestHostView_FlagsARedactedAddress(t *testing.T) {
+	cases := []struct {
+		kind, addr string
+		want       bool
+	}{
+		{"tcp", "tcp://deploy:hunter2@docker.example:2376", true},
+		{"tcp", "tcp://deploy@docker.example:2376", true},
+		{"tcp", "tcp://docker.example:2376?token=tok", true},
+		{"local", "unix://u:p@/var/run/docker.sock", true},
+		{"tcp", "tcp://docker.example:2376", false},
+		{"local", "", false},
+		{"ssh", "deploy@box.lan", false},
+	}
+	for _, c := range cases {
+		row := hostView(store.Host{Kind: c.kind, Address: c.addr}, monitor.HostHealth{}, false)
+		if row["addressRedacted"] != c.want {
+			t.Errorf("%s %q: addressRedacted = %v, want %v", c.kind, c.addr, row["addressRedacted"], c.want)
+		}
+	}
+}

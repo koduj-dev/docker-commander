@@ -8,7 +8,7 @@ import { toastableEvents, useAlertPulse } from "../lib/alertStream";
 import { useToasts, type ToastTone } from "../components/Toasts";
 import type { Host, UpdateStatus } from "../lib/types";
 import { setHostId } from "../lib/host";
-import { activeHostId, loadHosts, syncHostSelection } from "../lib/hostList";
+import { activeHostId, hostListGeneration, loadHosts, syncHostSelection } from "../lib/hostList";
 import { getPref, setPref } from "../lib/prefs";
 import { getCollapsedGroups, setGroupCollapsed } from "../lib/sidebarGroups";
 import { useDocumentTitle } from "../lib/title";
@@ -84,12 +84,18 @@ function pathMatches(pathname: string, item: NavItem): boolean {
 function HostSwitcher() {
   const [hosts, setHosts] = useState<Host[]>([]);
   useEffect(() => {
+    // A list that lands after unmount or after the session ended (sign-out)
+    // belongs to no one on screen: it may neither store a host nor reload.
+    let cancelled = false;
+    const gen = hostListGeneration();
     loadHosts().then((hs) => {
+      if (cancelled || gen !== hostListGeneration()) return;
       setHosts(hs);
       // The switcher fell back to a host the requests weren't going to: store
       // it and reload, like picking it, so pages and sockets bind to it.
       if (syncHostSelection(hs)) window.location.reload();
     });
+    return () => { cancelled = true; };
   }, []);
   // Disabled hosts aren't monitored — there's nothing to view, so leave them out.
   const enabled = hosts.filter((h) => !h.disabled);

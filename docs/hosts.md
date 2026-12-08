@@ -94,7 +94,9 @@ shows it as a **quarantined** badge on the host card, with the reason. An admin
 fixes a TCP host with **Edit connection** (the pencil on its card), which sends
 `PATCH /api/hosts/{id}` with the changed fields only. Stored TLS material is
 never shown, so an empty certificate or key field keeps the stored value, and an
-address the host list shows redacted isn't prefilled. The server's validation
+address the host list shows redacted (flagged `addressRedacted: true`) isn't
+prefilled; whatever address is typed is sent, even one equal to the shown
+address, as when a dropped user is all that needed fixing. The server's validation
 message appears in the form. If a save doesn't lift the quarantine, the form says
 so and shows the reason that still applies.
 

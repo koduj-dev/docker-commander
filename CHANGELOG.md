@@ -35,7 +35,10 @@ All notable changes to Docker Commander are documented here. The format follows
   only made live when its address passes the same check as a new host, so one
   with a user and password in it is quarantined rather than kept with them.
   `PATCH /api/hosts/{id}` answers with `lifted` and the remaining `quarantine`,
-  and the MCP `list_hosts` tool leaves stored credentials out of addresses. Adding or editing a
+  and the MCP `list_hosts` tool leaves stored credentials out of addresses.
+  The host list flags such an address with `addressRedacted`, so Edit
+  connection neither prefills it nor refuses to save it when the correction is
+  exactly the address shown. Adding or editing a
   TCP host now checks its settings: the address must be `unix:///path` or
   `tcp://host:port` (a path after the port is fine) with a lowercase scheme and
   no user, password, query or fragment, so `http(s)://` addresses and `tcp://`
@@ -221,7 +224,11 @@ All notable changes to Docker Commander are documented here. The format follows
   host it shows is now the one pages use.
 - **Typing while a file saves is kept.** In the project and template editors,
   text typed while Save was in flight was replaced by the saved copy, also
-  when it was typed back to the original text (#398).
+  when it was typed back to the original text (#398). If the saved file is
+  deleted (from another tab) before the editor reloads, the editor no longer
+  carries its text into the file it falls back to, where the next Save would
+  have written it; text typed since the save stays open under the deleted
+  file's name, and Save recreates it.
 - The alert feed ignores a slow answer for filters that have since changed,
   and opening a second confirmation dialog while one is open closes the first
   as cancelled instead of leaving it waiting forever (#400).

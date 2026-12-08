@@ -15,6 +15,7 @@ import type { Project, ProjectFile } from "../lib/types";
 const projectFiles = vi.hoisted(() => vi.fn());
 const writeProjectFile = vi.hoisted(() => vi.fn());
 const downProject = vi.hoisted(() => vi.fn());
+const deleteProjectFile = vi.hoisted(() => vi.fn());
 
 vi.mock("../lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/api")>();
@@ -26,6 +27,7 @@ vi.mock("../lib/api", async (importOriginal) => {
       projectFiles,
       writeProjectFile,
       downProject,
+      deleteProjectFile,
       listProjectSecrets: vi.fn().mockResolvedValue([]),
       projectDownloadUrl: () => "/dl",
       projectFileDownloadUrl: () => "/dl",
@@ -227,5 +229,56 @@ describe("ProjectEditor Down (#392)", () => {
     const confirm = [...container.querySelectorAll("form button")].find((b) => b.textContent?.trim() === "Down") as HTMLButtonElement;
     await act(async () => confirm.click());
     expect(downProject).toHaveBeenCalledWith(7);
+  });
+});
+
+// The saved file deleted (another tab) before the reload after the save: the
+// editor falls back to another file, and must not carry the vanished file's
+// text into it — Save would then write it over that file.
+describe("ProjectEditor: the saved file vanished before the reload", () => {
+  async function saveB(typeDuring?: string) {
+    projectFiles.mockResolvedValue([file("C0\n"), file("b\n", "b.txt")]);
+    await render();
+    await openFile("b.txt");
+    let finishWrite: () => void = () => {};
+    writeProjectFile.mockReturnValue(new Promise<void>((res) => { finishWrite = res; }));
+    await act(async () => type("B1\n"));
+    await act(async () => buttonText("Save")!.click());
+    if (typeDuring) await act(async () => type(typeDuring));
+    projectFiles.mockResolvedValue([file("C0\n")]); // b.txt deleted meanwhile
+    await act(async () => finishWrite());
+    await act(async () => {});
+  }
+
+  it("opens the fallback file with its own content when nothing was typed", async () => {
+    await saveB();
+    expect(editor().value).toBe("C0\n");
+    expect(buttonText("Save")!.disabled).toBe(true);
+  });
+
+  it("keeps what was typed since the save under its own name, as a new unsaved file", async () => {
+    await saveB("B2\n");
+    expect(editor().value).toBe("B2\n");
+    writeProjectFile.mockResolvedValue(undefined);
+    await act(async () => buttonText("Save")!.click());
+    expect(writeProjectFile).toHaveBeenLastCalledWith(7, "b.txt", "B2\n");
+  });
+});
+
+// Only a reload after a save keeps a vanished file open: deleting the open
+// file, edited or not, moves on to another file.
+describe("ProjectEditor: deleting the open file", () => {
+  it("opens another file even with edits in the deleted one", async () => {
+    projectFiles.mockResolvedValue([file("C0\n"), file("b\n", "b.txt")]);
+    await render();
+    await openFile("b.txt");
+    await act(async () => type("B1\n"));
+    deleteProjectFile.mockResolvedValue(undefined);
+    projectFiles.mockResolvedValue([file("C0\n")]);
+    const row = [...container.querySelectorAll("div.cursor-pointer")].find((d) => d.textContent?.trim().startsWith("b.txt"))!;
+    await act(async () => (row.querySelector('button[title="Delete file"]') as HTMLButtonElement).click());
+    await act(async () => ([...container.querySelectorAll("form button")].find((b) => b.textContent?.trim() === "Delete") as HTMLButtonElement).click());
+    await act(async () => {});
+    expect(editor().value).toBe("C0\n");
   });
 });

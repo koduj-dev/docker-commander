@@ -261,11 +261,14 @@ function HostAlertEmail({ host, onSaved }: { host: Host; onSaved: () => void }) 
 }
 
 // shownAddressIsReal says whether the address the host list shows is the stored
-// one. The list redacts what may be a secret (a user:password, a query string),
-// and a redacted address must not be offered as the starting value: saving it
-// unchanged would write the placeholder over the real address.
-export function shownAddressIsReal(address: string): boolean {
-  return !address.includes("<redacted>") && !address.includes("?…");
+// one. The list redacts what may be a secret (a user:password, a query string)
+// and says so with addressRedacted; a dropped user@ leaves no trace in the
+// address itself. A redacted address is not offered as the starting value, and
+// whatever the admin types is sent — even the shown address, which is then a
+// correction, not "unchanged". The markers are checked too, for a server
+// that doesn't send the flag.
+export function shownAddressIsReal(host: Pick<Host, "address" | "addressRedacted">): boolean {
+  return !host.addressRedacted && !host.address.includes("<redacted>") && !host.address.includes("?…");
 }
 
 // connectionEdit builds the PATCH body: only what the admin actually changed.
@@ -286,7 +289,7 @@ export function connectionEdit(shown: string, address: string, tls: { tlsCa: str
 // edit lifted a quarantine; a refusal is shown in place, with what was typed
 // kept for another try.
 function EditConnectionModal({ host, onClose, onSaved }: { host: Host; onClose: () => void; onSaved: () => void }) {
-  const shownReal = shownAddressIsReal(host.address);
+  const shownReal = shownAddressIsReal(host);
   const [address, setAddress] = useState(shownReal ? host.address : "");
   const [tlsCa, setTlsCa] = useState("");
   const [tlsCert, setTlsCert] = useState("");
