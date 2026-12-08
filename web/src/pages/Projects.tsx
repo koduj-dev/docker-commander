@@ -1794,8 +1794,11 @@ export function ProjectEditor({ project, composeAvailable, deployed, stack, onCl
     setCollapsedDirs((s) => { if (!s.has(path)) return s; const n = new Set(s); n.delete(path); return n; });
   };
 
-  const original = files?.find((f) => f.name === active)?.content ?? "";
-  const dirty = files != null && active !== "" && draft !== original;
+  // A file missing from the list (it vanished during a save, and what was typed
+  // into it is kept) is unsaved whatever the draft holds, empty included.
+  const activeFile = files?.find((f) => f.name === active);
+  const original = activeFile?.content ?? "";
+  const dirty = files != null && active !== "" && (!activeFile || draft !== original);
 
   // afterSave names the file a save just wrote. The reload that follows must
   // not replace what was typed while the save was in flight (#398): it shows
@@ -1972,8 +1975,6 @@ export function ProjectEditor({ project, composeAvailable, deployed, stack, onCl
       onOutput({ title: `${project.name} — deploy preview`, text: e instanceof Error ? e.message : "failed", ok: false });
     } finally { setBusy(""); }
   };
-
-  const activeFile = files?.find((f) => f.name === active);
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 grid place-items-center p-6" onClick={(e) => { e.stopPropagation(); onClose(); }}>

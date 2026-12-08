@@ -244,7 +244,7 @@ describe("ProjectEditor: the saved file vanished before the reload", () => {
     writeProjectFile.mockReturnValue(new Promise<void>((res) => { finishWrite = res; }));
     await act(async () => type("B1\n"));
     await act(async () => buttonText("Save")!.click());
-    if (typeDuring) await act(async () => type(typeDuring));
+    if (typeDuring !== undefined) await act(async () => type(typeDuring));
     projectFiles.mockResolvedValue([file("C0\n")]); // b.txt deleted meanwhile
     await act(async () => finishWrite());
     await act(async () => {});
@@ -262,6 +262,17 @@ describe("ProjectEditor: the saved file vanished before the reload", () => {
     writeProjectFile.mockResolvedValue(undefined);
     await act(async () => buttonText("Save")!.click());
     expect(writeProjectFile).toHaveBeenLastCalledWith(7, "b.txt", "B2\n");
+  });
+
+  // An emptied draft is still a change for a file that no longer exists: the
+  // missing file must be savable, recreated empty.
+  it("lets an emptied draft of the vanished file be saved", async () => {
+    await saveB("");
+    expect(editor().value).toBe("");
+    expect(buttonText("Save")!.disabled).toBe(false);
+    writeProjectFile.mockResolvedValue(undefined);
+    await act(async () => buttonText("Save")!.click());
+    expect(writeProjectFile).toHaveBeenLastCalledWith(7, "b.txt", "");
   });
 });
 

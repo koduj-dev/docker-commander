@@ -169,6 +169,22 @@ describe("TemplateFilesModal: the saved file vanished before the reload", () => 
     await act(async () => saveButton().click());
     expect(writeTemplateFile).toHaveBeenLastCalledWith("t1", "b.txt", "B2\n");
   });
+
+  it("lets an emptied draft of the vanished file be saved", async () => {
+    await openFile("b.txt");
+    const finish = pendingWrite();
+    await act(async () => type("B1\n"));
+    await act(async () => saveButton().click());
+    await act(async () => type(""));
+    templateFiles.mockResolvedValue([file("T0\n")]);
+    await act(async () => finish());
+    await act(async () => {});
+    expect(editor().value).toBe("");
+    expect(saveButton().disabled).toBe(false);
+    writeTemplateFile.mockResolvedValue(undefined);
+    await act(async () => saveButton().click());
+    expect(writeTemplateFile).toHaveBeenLastCalledWith("t1", "b.txt", "");
+  });
 });
 
 // Only a reload after a save keeps a vanished file open: deleting the open

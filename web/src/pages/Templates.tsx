@@ -427,9 +427,11 @@ export function TemplateFilesModal({ template, viewOnly = false, onClose }: { te
   }, [template.id, readOnly]);
   useEffect(() => { loadFiles(); }, [loadFiles]);
 
-  const original = files?.find((f) => f.name === active)?.content ?? "";
-  const dirty = !readOnly && files != null && active !== "" && draft !== original;
+  // A file missing from the list (it vanished during a save, and what was typed
+  // into it is kept) is unsaved whatever the draft holds, empty included.
   const activeFile = files?.find((f) => f.name === active);
+  const original = activeFile?.content ?? "";
+  const dirty = !readOnly && files != null && active !== "" && (!activeFile || draft !== original);
 
   const toggleDir = (path: string) => setCollapsedDirs((s) => { const n = new Set(s); n.has(path) ? n.delete(path) : n.add(path); return n; });
   const enterDir = (path: string) => {
