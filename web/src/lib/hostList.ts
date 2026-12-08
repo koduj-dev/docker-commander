@@ -20,8 +20,18 @@ export function loadHosts(): Promise<Host[]> {
   return hostsPromise;
 }
 
+// generation counts the resets (one per sign-out or ended session). A caller
+// notes it before loadHosts and compares after: a host list that arrives for a
+// session that has since ended must not change the host selection.
+let generation = 0;
+
 export function resetHostList(): void {
   hostsPromise = null;
+  generation++;
+}
+
+export function hostListGeneration(): number {
+  return generation;
 }
 
 // activeHostId resolves the currently selected host among the enabled ones: the

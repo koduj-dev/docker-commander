@@ -151,6 +151,8 @@ export interface Host {
   name: string;
   kind: string; // local | tcp | ssh
   address: string;
+  /** The shown address is redacted (a user and password, a query left out): not the stored one. */
+  addressRedacted?: boolean;
   alertEmail?: string;
   disabled?: boolean;
   reachable?: boolean; // monitor's live view; false = daemon unreachable

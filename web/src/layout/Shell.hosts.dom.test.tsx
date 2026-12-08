@@ -7,6 +7,7 @@ import { Shell } from "./Shell";
 import { DialogProvider } from "../components/Dialog";
 import { clearHostSelection, getHostId, setHostId } from "../lib/host";
 import { resetHostList } from "../lib/hostList";
+import { clearUserState } from "../lib/session";
 import type { Host } from "../lib/types";
 
 // The host switcher shows a fallback when nothing (or nothing usable) is
@@ -85,5 +86,35 @@ describe("host switcher fallback", () => {
     await renderShell();
     expect(getHostId()).toBe(3);
     expect(reload).not.toHaveBeenCalled();
+  });
+});
+
+// The host list can land after the session ended (signed out, or the 401 that
+// ends it) or after the sidebar unmounted: it must not store a host or reload.
+describe("a late host list", () => {
+  function pendingHosts() {
+    let resolve: (hs: Host[]) => void = () => {};
+    hosts.mockReturnValue(new Promise<Host[]>((r) => { resolve = r; }));
+    return (hs: Host[]) => resolve(hs);
+  }
+
+  it("is ignored after the session ended", async () => {
+    const land = pendingHosts();
+    await renderShell();
+    clearUserState();
+    await act(async () => land([host(3, "tcp"), host(4, "tcp")]));
+    expect(getHostId()).toBeNull();
+    expect(localStorage.getItem("dc.host")).toBeNull();
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("is ignored after unmount", async () => {
+    const land = pendingHosts();
+    await renderShell();
+    act(() => root.unmount());
+    await act(async () => land([host(3, "tcp"), host(4, "tcp")]));
+    expect(getHostId()).toBeNull();
+    expect(reload).not.toHaveBeenCalled();
+    root = createRoot(container); // afterEach unmounts again
   });
 });
