@@ -14,6 +14,7 @@ import { useDialogs } from "../components/Dialog";
 import { describeClient, sinceLabel, type ClientKind } from "../lib/userAgent";
 import { createPasskey, describePasskeyError, passkeysSupported } from "../lib/webauthn";
 import { withBase } from "../lib/base";
+import { localHostIds, remoteWriteHosts } from "../auth/access";
 
 type Tab = "account" | "security" | "access" | "prefs";
 
@@ -31,9 +32,13 @@ export function Profile() {
   // Separate from `access` being null: that meant both "still loading" and
   // "the request failed", so a failure left the page spinning forever.
   const [accessErr, setAccessErr] = useState("");
+  // The local host's row id(s): a grant may list it, and it is the local
+  // daemon, not one more host (see localHostIds).
+  const [localIds, setLocalIds] = useState<number[]>([]);
 
   const load = useCallback(() => {
     setAccessErr("");
+    api.hosts().then((hs) => setLocalIds(localHostIds(hs))).catch(() => {});
     api.myAccess().then(setAccess).catch((e) => {
       setAccess(null);
       setAccessErr(e instanceof Error ? e.message : "could not load your permissions");
@@ -65,7 +70,7 @@ export function Profile() {
 
         {tab === "account" && <AccountTab onSaved={refresh} />}
         {tab === "security" && <SecurityTab onChanged={refresh} />}
-        {tab === "access" && <AccessTab access={access} error={accessErr} onRetry={load} />}
+        {tab === "access" && <AccessTab access={access} error={accessErr} onRetry={load} localIds={localIds} />}
         {tab === "prefs" && <PrefsTab />}
       </div>
     </>
@@ -729,7 +734,13 @@ function SessionRow({ session, busy, disabled, onRevoke }: {
 
 // AccessTab shows what this account can actually reach and where each permission
 // came from — the overlay of its roles and its own section grants.
-function AccessTab({ access, error, onRetry }: { access: MyAccess | null; error: string; onRetry: () => void }) {
+// writeReachLabel says where a host-scoped write applies: the local daemon is
+// always in it, plus any remote hosts.
+export function writeReachLabel(remote: number): string {
+  return remote === 0 ? "change on the local host only" : `change on local + ${remote} host${remote === 1 ? "" : "s"}`;
+}
+
+function AccessTab({ access, error, onRetry, localIds }: { access: MyAccess | null; error: string; onRetry: () => void; localIds: number[] }) {
   if (error) {
     return (
       <div className="card p-5 space-y-3 max-w-2xl">
@@ -835,9 +846,11 @@ function AccessTab({ access, error, onRetry }: { access: MyAccess | null; error:
                 <tr key={g.section} className="border-b border-border/50">
                   <td className="py-2 font-medium">{sectionLabel(g.section)}</td>
                   <td className="py-2">
-                    {g.write
-                      ? <span className="text-ok">view and change</span>
-                      : <span className="text-muted">view only</span>}
+                    {!g.write
+                      ? <span className="text-muted">view only</span>
+                      : g.writeAllHosts
+                        ? <span className="text-ok">view and change</span>
+                        : <span><span className="text-ok">{writeReachLabel(remoteWriteHosts(g, localIds).length)}</span><span className="text-muted">, view elsewhere</span></span>}
                   </td>
                   <td className="py-2 text-xs text-muted">
                     {g.allHosts === false
@@ -853,6 +866,8 @@ function AccessTab({ access, error, onRetry }: { access: MyAccess | null; error:
         <p className="text-xs text-muted">
           Sections an admin has turned off installation-wide never appear here, even if a role grants them.
           <b> Where</b> is the set of Docker hosts a grant reaches; the local daemon is always included.
+          Records that apply to every host — alert rules, log parse rules, project templates, service blocks,
+          compose fragments, registries, and adding a host — need <b>view and change</b> on every host.
         </p>
       </div>
     </div>

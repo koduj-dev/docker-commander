@@ -148,7 +148,8 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 	names := s.hostNames(r.Context())
 	// A project names its target host, so listing one on an out-of-scope host
 	// would disclose that host's workloads to someone who can't deploy there.
-	visible := s.visibleHosts(r)
+	// Scoped by the "projects" grant, not reach in other sections.
+	visible := s.sectionVisibleHosts(r, "projects")
 	out := make([]projectJSON, 0, len(projects))
 	for _, p := range projects {
 		if !visible(p.HostID) {
@@ -257,6 +258,16 @@ func (s *Server) handleImportProject(w http.ResponseWriter, r *http.Request) {
 	data, err := io.ReadAll(io.LimitReader(streamingBody(w, r), maxImportBytes))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "could not read upload")
+		return
+	}
+	// The directory is sized up before zip.NewReader allocates a record per
+	// entry: 32 MiB holds ~700,000 empty ones.
+	if err := docker.CheckZip(bytes.NewReader(data), int64(len(data))); err != nil {
+		if errors.Is(err, docker.ErrArchiveTooManyEntries) {
+			writeErr(w, http.StatusRequestEntityTooLarge, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadRequest, "not a valid .zip archive")
 		return
 	}
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
@@ -743,7 +754,16 @@ func (s *Server) handleRenameProject(w http.ResponseWriter, r *http.Request) {
 	// Turning the opt-in ON means "mount arbitrary paths on the remote host", so
 	// it needs the same authority as managing hosts — not merely project access.
 	// Turning it OFF only ever narrows, so it stays allowed.
-	if body.AllowRemoteHostPaths && !p.AllowRemoteHostPaths {
+	//
+	// Keeping it ON while moving the project is the same grant on a NEW host: the
+	// admin who allowed host paths allowed them on the old one. Without this the
+	// opt-in travelled with the project to any host the caller could merely read
+	// (GHSA-j64h-39pj-r6jx).
+	//
+	// Compared as normalized ids: 0 and the local row's id are the same host,
+	// and saying the same host two ways is not a move.
+	moving := s.store.NormalizeHostID(r.Context(), body.HostID) != s.store.NormalizeHostID(r.Context(), p.HostID)
+	if body.AllowRemoteHostPaths && (!p.AllowRemoteHostPaths || moving) {
 		if err := s.requireHostsPermission(r, body.HostID); err != nil {
 			writeErr(w, http.StatusForbidden, err.Error())
 			return
@@ -1750,6 +1770,16 @@ func (s *Server) loadProject(w http.ResponseWriter, r *http.Request) (*store.Pro
 		writeErr(w, http.StatusBadRequest, "invalid project id")
 		return nil, false
 	}
+	return s.loadProjectByID(w, r, id, isWriteRequest(r))
+}
+
+// loadProjectByID is loadProject for a project named somewhere other than the
+// {id} path segment — a request body, say. Everything loadProject says below
+// about host scope applies: a record addressed in the body escapes the
+// middleware exactly like one in the path, because the middleware only ever sees
+// `?host=`. write says whether the caller is about to change the project (or act
+// on its host) or only read it; copying its files elsewhere is a read.
+func (s *Server) loadProjectByID(w http.ResponseWriter, r *http.Request, id int64, write bool) (*store.Project, bool) {
 	p, err := s.store.ProjectByID(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "project not found")
@@ -1782,7 +1812,7 @@ func (s *Server) loadProject(w http.ResponseWriter, r *http.Request) (*store.Pro
 		writeErr(w, http.StatusNotFound, "project not found")
 		return nil, false
 	}
-	if isWriteRequest(r) {
+	if write {
 		if err := s.requireSectionOnHost(r, "projects", true, p.HostID); err != nil {
 			writeErr(w, http.StatusForbidden, "read-only")
 			return nil, false

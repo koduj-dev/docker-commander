@@ -217,10 +217,11 @@ that also reads like a version-specific break. The fixture now force-removes its
 own names before creating them (`freeName`), so a poisoned daemon self-heals.
 
 **Both env vars are required**, and forgetting one fails confusingly:
-`DC_COMPAT_DOCKER` points the app's Docker client at the pinned daemon, while
-`DOCKER_HOST` points the `docker compose` subprocess at the same one. Set only the
-first and the Compose tests deploy to your own daemon, then hang waiting for
-containers that started somewhere else.
+`DOCKER_HOST` points both the app's local host and the `docker compose`
+subprocess at the pinned daemon; a local host ignores any stored address, so
+`DOCKER_HOST` is what decides. `DC_COMPAT_DOCKER` names the daemon under test, and
+the suite refuses to run when the two differ, rather than quietly testing your own
+daemon.
 
 ## Adversarial review — and why it is deliberately not a tier
 

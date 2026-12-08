@@ -7,7 +7,8 @@ import { api } from "../lib/api";
 import { toastableEvents, useAlertPulse } from "../lib/alertStream";
 import { useToasts, type ToastTone } from "../components/Toasts";
 import type { Host, UpdateStatus } from "../lib/types";
-import { getHostId, setHostId } from "../lib/host";
+import { setHostId } from "../lib/host";
+import { activeHostId, hostListGeneration, loadHosts, syncHostSelection } from "../lib/hostList";
 import { getPref, setPref } from "../lib/prefs";
 import { getCollapsedGroups, setGroupCollapsed } from "../lib/sidebarGroups";
 import { useDocumentTitle } from "../lib/title";
@@ -77,29 +78,24 @@ function pathMatches(pathname: string, item: NavItem): boolean {
   return pathname === item.to || pathname.startsWith(`${item.to}/`);
 }
 
-// loadHosts memoises the host list so the switcher and the per-page badge don't
-// each refetch it. A host change reloads the page, which clears this cache.
-let hostsPromise: Promise<Host[]> | null = null;
-function loadHosts(): Promise<Host[]> {
-  if (!hostsPromise) hostsPromise = api.hosts().catch(() => [] as Host[]);
-  return hostsPromise;
-}
-
-// activeHostId resolves the currently selected host among the enabled ones: the
-// explicit choice (if still enabled), else the local host, else the first.
-function activeHostId(hosts: Host[]): number | undefined {
-  const enabled = hosts.filter((h) => !h.disabled);
-  const stored = getHostId();
-  return enabled.find((h) => h.id === stored)?.id ?? enabled.find((h) => h.kind === "local")?.id ?? enabled[0]?.id;
-}
-
 // HostSwitcher selects the active Docker host. Changing it reloads the app so
 // every view and WebSocket re-binds to the new host cleanly. Hidden when there
 // is only one host (nothing to switch).
 function HostSwitcher() {
   const [hosts, setHosts] = useState<Host[]>([]);
   useEffect(() => {
-    loadHosts().then(setHosts);
+    // A list that lands after unmount or after the session ended (sign-out)
+    // belongs to no one on screen: it may neither store a host nor reload.
+    let cancelled = false;
+    const gen = hostListGeneration();
+    loadHosts().then((hs) => {
+      if (cancelled || gen !== hostListGeneration()) return;
+      setHosts(hs);
+      // The switcher fell back to a host the requests weren't going to: store
+      // it and reload, like picking it, so pages and sockets bind to it.
+      if (syncHostSelection(hs)) window.location.reload();
+    });
+    return () => { cancelled = true; };
   }, []);
   // Disabled hosts aren't monitored — there's nothing to view, so leave them out.
   const enabled = hosts.filter((h) => !h.disabled);

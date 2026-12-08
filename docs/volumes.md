@@ -51,7 +51,8 @@ a moment before it would have succeeded.
 ## File browser
 - **Navigate** directories and **create** folders.
 - **Upload** one file at a time, or **Extract** an archive (`.zip`, `.tar`,
-  `.tar.gz`) into the current directory.
+  `.tar.gz`) into the current directory. A `.zip` may hold up to 100,000
+  entries.
 - **Download** a file (binary-safe), or the current folder as `.tar` with
   **Dir**, and **delete** files and folders.
 
@@ -63,7 +64,8 @@ them; the download buttons aren't shown.
 A named volume has no path reachable through the Docker API. So **Browse files**
 runs a tiny throwaway helper container with the volume mounted, and uses the same
 in-container file operations as the container Files tab. That's why it works on
-local, TCP and SSH hosts.
+local, TCP and SSH hosts. The volume must already exist: browsing a name that
+doesn't exist fails with "volume not found" and never creates the volume.
 
 The helper is hidden from the Containers view and removed automatically: when you
 close the browser, at startup (local host only), and once it is over 2 hours old,

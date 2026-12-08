@@ -11,8 +11,10 @@ Admins also see a **Docker Commander** group above the host checks: how Docker
 Commander itself is installed and what its environment stops it from doing (see
 [Docker Commander checks](#docker-commander-checks)).
 
-The checks run as soon as you open the page. **Run diagnostics** runs them again.
-Each result is **OK**, **Warning**, **Failed** or **Skipped**. A warning or
+The checks run as soon as you open the page. **Run diagnostics** runs them again;
+its spinner shows while they run, and the **Last check** tile next to the counts
+shows the time of the newest result, so a rerun is visible even when nothing
+changed. Each result is **OK**, **Warning**, **Failed** or **Skipped**. A warning or
 failure opens with its details, for example the names of the affected
 containers.
 
@@ -43,6 +45,13 @@ which command updates instead.
 **A container won't start: "port is already allocated".** **Duplicate port
 bindings** shows which running containers already hold the port.
 
+**Every action on a host fails with "this host is quarantined".** The host was a
+second local host in an older version and could not be converted safely, for
+example because it took its TLS certificates from the environment. Docker
+Commander won't connect to it. The Hosts page marks it **quarantined** with
+the reason. An admin fixes it with **Edit connection** on its card, or deletes
+it (see [Hosts](hosts.md)).
+
 ## The checks
 
 | Check | Fails or warns when |
@@ -66,7 +75,7 @@ off limits, which is one of the things they catch).
 | **Installation and updates** | Update & restart can't run because the binary's directory isn't writable (warning). A package install, a container, `DC_SELF_UPDATE=0` and Windows are OK, with the way to update instead. Details name the version, the binary, the service user and whether systemd or a container started it. |
 | **Service sandbox** | Never fails: it reports what the systemd unit hides or makes read-only (`ProtectHome`, `ProtectSystem=strict`), so the failures below make sense. Outside systemd (a container, a read-only root) it reports the same limits without blaming systemd. |
 | **Data directory** | The data directory, an entry in it, or a per-project directory isn't writable (fail), typically files left owned by root after a restore run with `sudo`. Shows the `chown` that fixes it. Looks at up to 500 paths. Skipped on Windows, where write access can't be checked without trying. |
-| **Local Docker access** | The local Docker daemon can't be reached (fail), with "permission denied" on the socket explained as a missing `docker` group membership. Skipped when the local host is disabled in Hosts (a remote-only install). |
+| **Local Docker access** | The local Docker daemon can't be reached (fail), with "permission denied" on the socket explained as a missing `docker` group membership. Skipped when the local host is disabled in Hosts (a remote-only install). Warns when the local host has a stored address from an older version: it is ignored, the local host always uses `DOCKER_HOST` or the default socket. |
 | **Local stack compose files** | A local stack's compose file can't be read (warning). Files that can be read but not saved are listed too; they open read-only and still redeploy (not checked on Windows). Stacks on SSH hosts are checked when opened. |
 | **Command-line tools** | `docker compose` isn't found (warning): Projects can't deploy and stacks can't redeploy. Also lists `docker buildx` (Dockerfile checks) and the optional `trivy` (image Scan). Each is looked up once per process, so restart after installing one. |
 

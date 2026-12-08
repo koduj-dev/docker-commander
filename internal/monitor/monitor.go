@@ -100,12 +100,18 @@ type ContainerStat struct {
 // metric returns the value a rule's metric names, and whether it is available.
 // cpu_total divides by the core count so a threshold means the same thing on a
 // 2-core box and a 64-core one.
+//
+// CPU and memory are unavailable when this poll's stats call for the container
+// failed (Sampled false): the zeroes then are "no reading", not "idle". Read as
+// 0 they resolved a `>` incident ("MEM back to normal") exactly when a pegged
+// container's stats call timed out, then fired it afresh on the next good poll,
+// and fired a `<` rule outright (#389).
 func (cs ContainerStat) metric(name string) (float64, bool) {
 	switch name {
 	case "mem":
-		return cs.MemPercent, true
+		return cs.MemPercent, cs.Sampled
 	case "cpu_total":
-		if cs.CPUCores <= 0 {
+		if !cs.Sampled || cs.CPUCores <= 0 {
 			return 0, false // without a core count the figure would be a guess
 		}
 		return cs.CPUPercent / cs.CPUCores, true
@@ -114,7 +120,7 @@ func (cs ContainerStat) metric(name string) (float64, bool) {
 	case "nettx_rate":
 		return cs.NetTxRate, cs.NetTxRateOK
 	default:
-		return cs.CPUPercent, true
+		return cs.CPUPercent, cs.Sampled
 	}
 }
 
@@ -126,10 +132,12 @@ func (m *Monitor) monitoredHosts(ctx context.Context) []store.Host {
 		return []store.Host{{ID: 0, Name: "local"}}
 	}
 	// Skip hosts the operator has disabled — the monitor stops watching events
-	// and sampling stats for them (e.g. a laptop that's offline).
+	// and sampling stats for them (e.g. a laptop that's offline) — and
+	// quarantined ones, which are refused every connection anyway: watching
+	// them would only raise "unreachable" alerts, even after one is enabled.
 	out := make([]store.Host, 0, len(hosts))
 	for _, h := range hosts {
-		if !h.Disabled {
+		if !h.Disabled && h.Quarantine == "" {
 			out = append(out, h)
 		}
 	}
@@ -153,7 +161,7 @@ type Monitor struct {
 	restarts  map[string][]time.Time // container id -> recent start timestamps
 
 	logMu      sync.Mutex
-	logCancels map[string]context.CancelFunc // "ruleID:cid" -> cancel
+	logCancels map[string]*follower // "ruleID:cid" -> running follower
 
 	healthMu sync.RWMutex
 	health   map[int64]HostHealth // host id -> reachability
@@ -171,7 +179,7 @@ func New(st *store.Store, dm *docker.Manager, hist history.Store) *Monitor {
 		history:       hist,
 		snapshot:      make(map[string]ContainerStat),
 		restarts:      make(map[string][]time.Time),
-		logCancels:    make(map[string]context.CancelFunc),
+		logCancels:    make(map[string]*follower),
 		health:        make(map[int64]HostHealth),
 		statsInterval: defaultStatsInterval,
 		dispatcher:    newDispatcher(st),
@@ -429,6 +437,8 @@ func (m *Monitor) evalResourceRules(ctx context.Context, snap map[string]Contain
 	// found fine", and resolving here would turn one ongoing incident into a
 	// resolve/fire pair every time a single poll couldn't read the metric.
 	unmeasured := map[string]bool{}
+	// Duration clocks this poll looked at; the rest are swept below.
+	seen := map[string]bool{}
 
 	for _, r := range rules {
 		if !r.Enabled || r.Type != "resource" {
@@ -443,11 +453,26 @@ func (m *Monitor) evalResourceRules(ctx context.Context, snap map[string]Contain
 				continue
 			}
 			val, ok := cs.metric(cfg.Metric)
+			key := ruleKey(r.ID, cs.ID)
+			seen[key] = true
 			if !ok {
-				unmeasured[stateKey(cs.HostID, cs.ID, cfg.metricKey())] = true
+				ck := stateKey(cs.HostID, cs.ID, cfg.metricKey())
+				unmeasured[ck] = true
+				// The duration a rule asks for is of OBSERVED readings over the
+				// threshold. A poll without a reading breaks that run, so a new
+				// incident needs the full duration again — otherwise two good
+				// samples either side of a gap of failed ones would count the
+				// gap as "over" (#389). Not for the rule whose incident is
+				// already open, though: restarting its clock would make the
+				// next good poll miss the dwell, lose the win and resolve it —
+				// the very flap this is meant to stop. Any OTHER rule on the
+				// same condition (a critical one over an open warning) still
+				// restarts, or the gap would count towards its escalation.
+				if st, open := prev[ck]; !open || st.RuleID != r.ID {
+					m.overSince.Delete(key)
+				}
 				continue
 			}
-			key := ruleKey(r.ID, cs.ID)
 			if !cfg.exceeds(val) {
 				m.overSince.Delete(key)
 				continue
@@ -466,6 +491,22 @@ func (m *Monitor) evalResourceRules(ctx context.Context, snap map[string]Contain
 			winners[ck] = candidate{rule: r, cfg: cfg, stat: cs, value: val}
 		}
 	}
+
+	// A clock nobody looked at this poll had no reading either: the host's
+	// container list failed (its containers are missing from snap altogether),
+	// or the container stopped or went away. Like a failed sample (#389) that
+	// breaks the run of observed readings, except for the rule whose incident
+	// is open, which keeps its clock so the next good poll does not resolve it.
+	openRule := make(map[string]bool, len(states))
+	for _, st := range states {
+		openRule[ruleKey(st.RuleID, st.ContainerID)] = true
+	}
+	m.overSince.Range(func(k, _ any) bool {
+		if key := k.(string); !seen[key] && !openRule[key] {
+			m.overSince.Delete(key)
+		}
+		return true
+	})
 
 	now := time.Now()
 	for ck, c := range winners {
@@ -972,9 +1013,9 @@ func (m *Monitor) reconcileLogFollowers(ctx context.Context) {
 
 	// Stop followers no longer wanted.
 	m.logMu.Lock()
-	for key, cancel := range m.logCancels {
+	for key, f := range m.logCancels {
 		if _, ok := want[key]; !ok {
-			cancel()
+			f.cancel()
 			delete(m.logCancels, key)
 		}
 	}
@@ -988,14 +1029,11 @@ func (m *Monitor) ensureFollower(ctx context.Context, key string, r store.AlertR
 		return
 	}
 	fctx, cancel := context.WithCancel(ctx)
-	m.logCancels[key] = cancel
+	f := &follower{cancel: cancel}
+	m.logCancels[key] = f
 	m.logMu.Unlock()
 
-	go runFollower(cancel, func() {
-		m.logMu.Lock()
-		delete(m.logCancels, key)
-		m.logMu.Unlock()
-	}, func() error {
+	go runFollower(cancel, func() { m.forgetFollower(key, f) }, func() error {
 		// tail "0": only match new lines, never the historical backlog.
 		return m.docker.StreamLogs(fctx, hostID, cid, true, "0", func(l docker.LogLine) {
 			if cfg.match(l.Message) {
@@ -1023,8 +1061,25 @@ func runFollower(cancel context.CancelFunc, cleanup func(), stream func() error)
 func (m *Monitor) stopAllFollowers() {
 	m.logMu.Lock()
 	defer m.logMu.Unlock()
-	for key, cancel := range m.logCancels {
-		cancel()
+	for key, f := range m.logCancels {
+		f.cancel()
+		delete(m.logCancels, key)
+	}
+}
+
+// follower is one running log follower. Entries are compared by pointer: the
+// key alone can't tell an old follower from its replacement.
+type follower struct{ cancel context.CancelFunc }
+
+// forgetFollower drops key's entry when it still belongs to f. A follower that
+// was stopped (rule disabled, stopAllFollowers) and replaced before its
+// goroutine finished used to delete its REPLACEMENT's entry on the way out; the
+// next reconcile then started a duplicate follower and every match alerted
+// twice (#389) — the generation bug the WebSocket hub already guards against.
+func (m *Monitor) forgetFollower(key string, f *follower) {
+	m.logMu.Lock()
+	defer m.logMu.Unlock()
+	if m.logCancels[key] == f {
 		delete(m.logCancels, key)
 	}
 }

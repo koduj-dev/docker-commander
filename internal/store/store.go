@@ -688,6 +688,15 @@ CREATE TABLE IF NOT EXISTS project_image_update_state (
 		`ALTER TABLE users ADD COLUMN auth_source TEXT NOT NULL DEFAULT 'local'`,
 		`ALTER TABLE users ADD COLUMN ui_prefs TEXT NOT NULL DEFAULT '{}'`,
 		`ALTER TABLE hosts ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0`,
+		// Why a host must not be dialled at all, set by MigrateStrayLocalHosts
+		// for a converted row whose connection settings did not survive. Unlike
+		// disabled (the monitor skips the host, everything else still reaches
+		// it), a quarantined host is refused everywhere until its connection
+		// settings are edited to a dialable address (UpdateHost) or it is deleted.
+		`ALTER TABLE hosts ADD COLUMN quarantine TEXT NOT NULL DEFAULT ''`,
+		// Why, as a code (store.Quarantine*), so an edit can tell whether it
+		// fixes the reason.
+		`ALTER TABLE hosts ADD COLUMN quarantine_code TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE projects ADD COLUMN host_id INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE projects ADD COLUMN allow_remote_host_paths INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''`,

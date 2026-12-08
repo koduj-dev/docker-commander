@@ -4,6 +4,236 @@ All notable changes to Docker Commander are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project uses
 [semantic versioning](https://semver.org/).
 
+## [1.7.5] — 2026-12-08
+
+### Security
+
+- **"Save as template" respects host scope.** Copying a project into a template
+  now needs read access to the project's host, like every other way of reading
+  its files (GHSA-2g43-4qpg-xf53).
+- **"Allow host paths" no longer travels with a moved project.** Moving a
+  project to another host with the setting kept on needs write access to Hosts,
+  the same as turning it on (GHSA-j64h-39pj-r6jx).
+- **MCP `list_hosts` lists only hosts the caller may see**, and a metrics series
+  with no recorded host is readable only by a caller without host restrictions
+  (GHSA-m23g-5jx3-jj3g).
+- **Host 0 is the local host and nothing else.** Requests that don't name a host
+  no longer fall back to another host when the local host was deleted. A
+  second local host can't be added, and a local host always uses the default
+  Docker socket (or `DOCKER_HOST`), never an address stored on its row. An
+  extra local host with a `unix://` or `tcp://` address from an older database
+  is converted at startup into a TCP host with that address, so it keeps
+  reaching the same daemon; one with any other address, or a `tcp://` one
+  while Docker TLS settings are in the environment, is converted and
+  quarantined: Docker Commander makes no connection to it and the monitor
+  doesn't watch it until an admin edits its connection settings so they fix
+  the reason (a dialable address, or TLS of its own) or deletes it. A TCP
+  host's address and TLS settings can now be changed in place through the API,
+  admin only and audited. A recovery bundle keeps the quarantine. With Docker
+  TLS settings in the environment, every extra local host that isn't a unix
+  socket is quarantined, whatever its address looks like. A converted host is
+  only made live when its address passes the same check as a new host, so one
+  with a user and password in it is quarantined rather than kept with them.
+  `PATCH /api/hosts/{id}` answers with `lifted` and the remaining `quarantine`,
+  and the MCP `list_hosts` tool leaves stored credentials out of addresses.
+  The host list flags such an address with `addressRedacted`, so Edit
+  connection neither prefills it nor refuses to save it when the correction is
+  exactly the address shown. Adding or editing a
+  TCP host now checks its settings: the address must be `unix:///path` or
+  `tcp://host:port` (a path after the port is fine) with a lowercase scheme and
+  no user, password, query or fragment, so `http(s)://` addresses and `tcp://`
+  without a port, which were accepted before, are refused; certificates must
+  parse, a client certificate needs its key, and a unix socket takes no TLS.
+  The host list (API and MCP), the logs and the audit log no longer show a
+  user and password, query or fragment stored in an older host address (a
+  query or fragment is shown as `?…`).
+  Maintenance windows that cover the local host are listed in the log for
+  review, and an address stored on the local host itself is reported by the
+  diagnostics. Disabling or deleting the local host, which every user shares,
+  needs an admin (GHSA-9cp3-6qrv-wpvq).
+- **Revoked sessions end everywhere.** The MCP sign-in (OAuth consent) page and
+  every open live connection (logs and stats, container shells, events, image
+  pulls and pushes) now check that the session is still valid, so signing out,
+  revoking a session, changing the password or the session expiring applies
+  there too, also while the database is slow to answer (GHSA-vxg7-3xw7-pw53).
+- **Browsing a volume never creates it.** The file browser refuses a volume that
+  doesn't exist (GHSA-7jmp-rrpg-9372).
+- **Host scope of combined roles.** A user holding a writable role on some hosts
+  and a read-only role on others could change things on the read-only hosts too.
+  Writes now need a writable grant on the host they target, and a role's
+  sections and hosts are saved and read together. The project, alert and audit
+  lists and container metrics history (in the UI and over MCP) follow their own
+  section's host scope,
+  and records that apply to every host (alert rules, log parsing rules, project
+  templates, service blocks, compose fragments, registries, adding a host) need
+  write on every host (GHSA-q958-wv77-w8v9, GHSA-8p2j-cx9q-w3xj).
+
+### Added
+
+- **Quarantined hosts are visible on the Hosts page**, with a badge and the
+  reason, and an admin can fix a TCP host there: **Edit connection** changes
+  its address and TLS certificate, client certificate and key (an empty field
+  keeps the stored one, which is never shown). The server's validation message
+  appears in the form, and a save that does not lift the quarantine says so.
+- **Troubleshooting shows when the checks last ran**, as a fifth tile, and the
+  **Run diagnostics** button keeps its spinner long enough to be seen, so a
+  rerun with the same results no longer looks like it did nothing.
+
+### Changed
+
+- **The UI follows per-host write access.** Downloads that need write
+  (export, file downloads, image save) appear only where the account can write
+  on the host being viewed (the local host counts as local whichever way it
+  is selected), Profile → Access says where a write applies ("change on local
+  + 1 host, view elsewhere", "change on the local host only"), and every
+  control that changes a record applying to every host is disabled with an
+  explanation for an account that can't write it on every host: creating,
+  editing, toggling, duplicating, renaming and deleting registries, alert
+  rules (and importing them), log parsing rules, presets, service blocks and
+  shared definitions (also from the New project builder and "Save as preset"
+  in the editor), and adding a host. Presets, service blocks, shared
+  definitions and alert rules open read-only instead, saying why.
+- **Moving a project that allows host paths** explains, before saving, that
+  keeping the setting needs write access to Hosts on the new host, and the
+  refusal says to untick "Allow host paths" or ask an admin. Moving a project
+  to the local daemon turns the setting off instead of asking for that access.
+- Routine Go, npm and GitHub Actions dependency updates, among them the Docker
+  client (moby API 1.57), the MCP Go SDK 1.9 and SQLite 1.64. The Topology
+  graph moves to React Flow 13; it keeps its dark theme and the same fit
+  padding. The test-only `ws` package goes to 8.23.1 (GHSA-37g9-w4hg-h9qr, a
+  dev dependency, not in the shipped binary).
+
+### Fixed
+
+- **`--restore --force` really restores.** After a crash the old database's
+  `-wal` file stays in the data dir, and SQLite replayed it over the restored
+  database, which then silently opened with the old data. Restore now unpacks
+  into a staging folder, moves the old database, its `-wal`/`-shm` files and the
+  project folders into `pre-restore-<time>-…/` (nothing is deleted) and only
+  then puts the restored copy in place. Project folders are replaced instead of
+  merged, so no file of an old project ends up in a restored one. A corrupt
+  archive (a bad gzip checksum included), one without the database or with an
+  unreadable database, or a failed step leaves the installation as it was; the
+  swap is flushed to disk step by step, and restored
+  folders keep the mode (setgid/sticky included; a replaced symlink lends its
+  target's) and, when run as root, the owner of the ones they replace. A
+  `RESTORE-IN-PROGRESS` marker names the `pre-restore-…` folder during the swap
+  (written first, also when restoring into an empty data dir);
+  if the restore is killed half way, the server refuses to start and says how to
+  finish or undo it (#385).
+- **A backup of a running install no longer fails on a file that changes
+  size** while it is read (a log a container writes into its project folder).
+  Such files are stored as they were when reading began and listed at the end
+  of the backup (#395).
+- **A stalled SSH host no longer freezes the whole UI.** The port prober,
+  diagnostics and stack file access dialled SSH while holding a lock every
+  Docker call needs, and the SSH handshake itself had no time limit, so one host
+  that accepted the connection and then went quiet hung every page and the
+  alert monitor for all hosts. The dial now happens outside the lock and the
+  handshake is bounded, and so is opening a connection to the remote Docker
+  socket: a host that stops answering after the handshake has its SSH
+  connection closed after 20 seconds (#386).
+- **SSH connections no longer leak.** Every time a remote host's client was
+  dropped (a slow health check, a host edit, shutdown) its SSH connection stayed
+  open, along with a remote sshd session. It is now closed once nothing has
+  used it for two minutes, so an operation still holding the old client keeps
+  working. A connection dialled while its host was being edited is no longer
+  kept, and a health check that fails late no longer drops the client that
+  replaced it. The ssh-agent connection is closed after each login,
+  and SSH diagnostics output can no longer be garbled by stdout and stderr
+  arriving at once (#387).
+- **Logs of containers with a TTY** (`tty: true` in compose, `docker run -t`)
+  work: the live view showed `unrecognized stream: 50`, the REST and MCP log
+  fetch returned nothing, and log alert rules never fired for them (#388).
+- **CPU and memory alert rules no longer flap on a missed stats sample.** When
+  a container's stats call failed or timed out (typically while it was pegged),
+  its CPU and memory read as 0: a `>` incident announced "back to normal" and
+  then fired again on the next poll, and a `<` rule fired outright. A missed
+  sample now counts as no reading, and a rule's duration counts only observed
+  readings: a gap restarts it, unless the incident is already open — whether
+  the stats call failed or the host's container list did. A log rule that was switched off and on
+  quickly could also end up with two followers and alert twice per match (#389).
+- **Extracting a `.zip` no longer buffers it in the server's heap.** The upload
+  was read into the process memory (up to 512 MiB, about twice that at peak),
+  so a few concurrent extracts could take the server down, and a zip over
+  512 MiB was cut off and reported as "not a valid .zip archive" although the
+  documented limit is 4 GiB. It is now written to a temporary file in the
+  system temp directory, like other uploads (on a tmpfs `/tmp` that is still
+  RAM, but not the server's). An archive over the 4 GiB limit is refused with a
+  413 that says so instead of "request body too large", and so is a zip with
+  more than 100,000 entries or a directory over 64 MiB, whose listing alone
+  would take a lot of memory (#390).
+- Editing a backup job that no longer exists returns 404 instead of
+  reporting success (#399).
+- **A restored seed volume keeps its driver and labels.** When a failed deploy
+  had removed a seeded volume, the restore recreated it as a plain local volume:
+  an NFS or other driver volume came back on local disk, without its labels.
+- **APT publish no longer fails when context-commander releases at the same
+  time.** Both projects publish into the shared `koduj-dev/apt` repository. When
+  the other one pushed first, our push was refused and the new `.deb` packages
+  were missing from APT until someone re-ran the job. The publish now rebuilds
+  the archive on top of the other project's commit and retries, so both
+  packages end up in one signed index (#374).
+- **Deploys to an SSH host use the host key trusted in Docker Commander.** A
+  host trusted with **Trust this host** worked for the dashboard, but project
+  deploys, builds and scans failed with *Host key verification failed*, because
+  the `docker` CLI checked only `~/.ssh/known_hosts`. They now verify against
+  the trusted key, like the rest of the app, and settings in the SSH client
+  configuration can't accept another key or reuse an unverified connection
+  (#397).
+- **A backport release no longer replaces the newest version in APT, Homebrew,
+  the image's `latest` tag or GitHub's "Latest" release.** The APT publish used
+  whatever release was marked latest instead of the tag that triggered it, the
+  Homebrew formula was rewritten for every tag, `latest` on ghcr.io moved to any
+  stable tag, and GitHub marked every new release "Latest", which the update
+  check reads, so tagging a patch for an older line would have downgraded
+  installs or hidden the newer version. All of them, and the `X.Y` image tags,
+  now follow the newest `vX.Y.Z`, even when releases land close together, and
+  `latest`/`X.Y` only ever point at an image the release has signed. A new
+  **Publish** workflow does this after every release (#396).
+- **Failed actions say so.** Start, Stop and Restart of a container (list and
+  detail, and bulk actions) show the server's error, e.g. "port is already
+  allocated", and so does a failed "Ack all" of alerts or image build. A failed
+  Stop/Restart/Remove of a stack, which the server reports as `{ok:false}`, and
+  a busy stack (409) show an error instead of looking successful. Delete,
+  revoke and toggle actions on Hosts, Registries, Backup jobs, MCP tokens,
+  sessions and OAuth clients, alert rules, webhooks, maintenance windows, log
+  parsing rules and Users report a failure instead of looking done (#391).
+- **Project Down asks first.** The Down button in the project list and in the
+  editor runs `docker compose down`, which removes every container and network
+  of the project; it now asks for confirmation like every other removal
+  (#392).
+- **Log lines no longer appear twice after a reconnect.** When the live
+  connection came back (a restart, a proxy timeout, a laptop waking up) the
+  last 300 lines of a container's logs, or 100 per container in Logs, were
+  added again, and a subscription made while disconnected was sent twice
+  (#393).
+- **An ended session goes back to the sign-in screen.** When the session
+  expires or is signed out from another device, the first refused request
+  signs the tab out, with a note saying why, instead of pages showing empty
+  lists and actions failing silently. An open dialog is closed and none opens
+  over the sign-in screen (the refused action's own error included), the live
+  connection stops retrying until the next sign-in (also after signing out,
+  and without a second connection when signing straight back in), the host
+  chosen in the sidebar is forgotten along with the host list, and an image
+  build refused for a lost session signs out too (#394).
+- **The host switcher and the pages agree on the host.** When nothing usable
+  was stored, the switcher showed a fallback (the first host, for an account
+  that can't see the local one; or the local host, in place of a disabled one)
+  while pages asked the local host or the stored one, and were refused. The
+  host it shows is now the one pages use.
+- **Typing while a file saves is kept.** In the project and template editors,
+  text typed while Save was in flight was replaced by the saved copy, also
+  when it was typed back to the original text (#398). If the saved file is
+  deleted (from another tab) before the editor reloads, the editor no longer
+  carries its text into the file it falls back to, where the next Save would
+  have written it; text typed since the save stays open under the deleted
+  file's name, and Save recreates it.
+- The alert feed ignores a slow answer for filters that have since changed,
+  and opening a second confirmation dialog while one is open closes the first
+  as cancelled instead of leaving it waiting forever (#400).
+
+
 ## [1.7.4] — 2026-11-16
 
 ### Added
@@ -2703,6 +2933,7 @@ Initial release: a single CGO-free Go binary with an embedded React UI.
   per-section permissions / read-only, feature flags, audit log, optional LDAP;
   secrets encrypted at rest.
 
+[1.7.5]: https://github.com/koduj-dev/docker-commander/releases/tag/v1.7.5
 [1.7.4]: https://github.com/koduj-dev/docker-commander/releases/tag/v1.7.4
 [1.7.3]: https://github.com/koduj-dev/docker-commander/releases/tag/v1.7.3
 [1.7.2]: https://github.com/koduj-dev/docker-commander/releases/tag/v1.7.2

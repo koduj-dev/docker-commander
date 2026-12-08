@@ -6,6 +6,7 @@ import type { BackupJob, BackupJobInput, BackupRun, Host, Project } from "../lib
 import { PageHeader } from "../layout/Shell";
 import { EmptyState, Spinner } from "../components/ui";
 import { useDialogs } from "../components/Dialog";
+import { errorMessage } from "../lib/errors";
 
 // Volume backup jobs: a trigger-and-status wrapper around a user-supplied
 // backup command (their own restic/borg/etc, already pointed at its own
@@ -122,12 +123,20 @@ export function BackupJobs() {
   useEffect(() => load(), [load]);
 
   const toggle = async (j: BackupJob) => {
-    await api.toggleBackupJob(j.id, !j.enabled);
+    try {
+      await api.toggleBackupJob(j.id, !j.enabled);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not change the backup job", message: errorMessage(e) });
+    }
     load();
   };
   const del = async (j: BackupJob) => {
     if (!(await dialogs.confirm({ title: "Delete backup job", message: <>Delete the backup job <code className="font-mono text-text">{j.name}</code>? Its run history will be deleted too.</>, danger: true, confirmLabel: "Delete" }))) return;
-    await api.deleteBackupJob(j.id);
+    try {
+      await api.deleteBackupJob(j.id);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not delete the backup job", message: errorMessage(e) });
+    }
     load();
   };
   const runNow = async (j: BackupJob) => {

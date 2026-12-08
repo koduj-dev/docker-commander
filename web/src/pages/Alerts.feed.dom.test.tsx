@@ -18,6 +18,7 @@ import type { AlertEvent } from "../lib/types";
 vi.mock("../lib/api", () => ({
   api: {
     alerts: vi.fn(),
+    ackAllAlerts: vi.fn(),
     hosts: () => Promise.resolve([]),
     savePrefs: () => Promise.resolve({ ok: true }),
   },
@@ -145,5 +146,36 @@ describe("Alerts feed: condition summary on the opening row", () => {
     const text = document.body.textContent ?? "";
     expect(text).toContain("Still firing for 27m");
     expect(text).toMatch(/Repeats\s*1 — last/);
+  });
+});
+
+// #400: a filter change and the alert poll both reload the feed, and nothing
+// stopped a slow answer for the OLD filters from landing after the new one.
+describe("Alerts feed: out-of-order answers", () => {
+  it("keeps the newest request's rows when an older one answers last", async () => {
+    let slow: (v: unknown) => void = () => {};
+    vi.mocked(api.alerts)
+      .mockReturnValueOnce(new Promise((res) => { slow = res; }) as never)
+      .mockResolvedValueOnce({ events: [{ ...row(7, "firing"), containerName: "fresh-one" }], total: 1, unread: 0, outstanding: 0 } as never);
+    const box = [...container.querySelectorAll("label")].find((l) => l.textContent?.includes("Show repeats"))!.querySelector("input") as HTMLInputElement;
+    await act(async () => box.click()); // request A (slow), for showRepeats=true
+    await act(async () => box.click()); // request B (fast), for showRepeats=false
+    expect(container.textContent).toContain("fresh-one");
+    await act(async () => slow({ events: [{ ...row(8, "firing"), containerName: "stale-one" }], total: 1, unread: 0, outstanding: 0 }));
+    expect(container.textContent).toContain("fresh-one");
+    expect(container.textContent).not.toContain("stale-one");
+  });
+});
+
+// #391: a failed "Ack all" looked like it worked.
+describe("Alerts feed: a failed Ack all", () => {
+  it("shows the server's reason", async () => {
+    vi.mocked(api.ackAllAlerts).mockRejectedValue(new Error("read-only"));
+    const ack = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("Ack all")) as HTMLButtonElement;
+    await act(async () => ack.click());
+    const confirm = [...container.querySelectorAll("form button")].find((b) => b.textContent?.trim() === "Acknowledge all") as HTMLButtonElement;
+    await act(async () => confirm.click());
+    expect(container.textContent).toContain("Could not acknowledge the alerts");
+    expect(container.textContent).toContain("read-only");
   });
 });

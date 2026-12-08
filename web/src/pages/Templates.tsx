@@ -11,6 +11,7 @@ import { Tabs } from "../components/Tabs";
 import { useDialogs } from "../components/Dialog";
 import { buildTree, TreeItem } from "../components/FileTree";
 import { bytes as fmtBytes } from "../lib/format";
+import { InstanceWideNotice, gated, instanceWideReason, useInstanceWideBlocked } from "../components/InstanceWide";
 // CodeMirror is heavy — load it only when an editor/viewer actually opens.
 const CodeEditor = lazy(() => import("../components/CodeEditor").then((m) => ({ default: m.CodeEditor })));
 
@@ -33,6 +34,7 @@ export function Templates() {
   const [openBlock, setOpenBlock] = useState<ServiceBlockMeta | "new" | null>(null);
   const [openFrag, setOpenFrag] = useState<ComposeFragmentMeta | "new" | null>(null);
   const [tab, setTab] = useState<TplTab>("presets");
+  const blocked = useInstanceWideBlocked("projects");
   const dialogs = useDialogs();
 
   const load = useCallback(() => {
@@ -79,15 +81,17 @@ export function Templates() {
   if (!templates || !blocks || !fragments)
     return (<><PageHeader title="Templates" /><div className="p-6 flex items-center gap-2 text-muted"><Spinner /> Loading…</div></>);
 
+  const blockedTitle = blocked ? instanceWideReason("projects") : undefined;
   const headerAction =
-    tab === "blocks" ? <button className="btn-primary px-3 py-1.5 text-sm" onClick={() => setOpenBlock("new")}><Plus className="h-4 w-4" /> New service block</button>
-    : tab === "definitions" ? <button className="btn-primary px-3 py-1.5 text-sm" onClick={() => setOpenFrag("new")}><Plus className="h-4 w-4" /> New definition</button>
+    tab === "blocks" ? <button className="btn-primary px-3 py-1.5 text-sm disabled:opacity-40" disabled={blocked} title={blockedTitle} onClick={() => setOpenBlock("new")}><Plus className="h-4 w-4" /> New service block</button>
+    : tab === "definitions" ? <button className="btn-primary px-3 py-1.5 text-sm disabled:opacity-40" disabled={blocked} title={blockedTitle} onClick={() => setOpenFrag("new")}><Plus className="h-4 w-4" /> New definition</button>
     : undefined;
 
   return (
     <>
       <PageHeader title="Templates" actions={headerAction} />
       <div className="p-6 space-y-4">
+        {blocked && <InstanceWideNotice section="projects" />}
         <Tabs
           active={tab}
           onChange={setTab}
@@ -112,13 +116,13 @@ export function Templates() {
                     {!!t.variables?.length && <div className="text-[11px] text-muted mt-0.5">{t.variables.length} variable{t.variables.length > 1 ? "s" : ""}</div>}
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
-                    <button className="btn-ghost px-2 py-1" title={t.deletable ? "Edit files" : "View files"} onClick={() => setOpenTpl(t)}>
-                      {t.deletable ? <FileText className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    <button className="btn-ghost px-2 py-1" title={t.deletable && !blocked ? "Edit files" : "View files"} onClick={() => setOpenTpl(t)}>
+                      {t.deletable && !blocked ? <FileText className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                     </button>
-                    <button className="btn-ghost px-2 py-1" title="Duplicate into an editable copy" onClick={() => duplicateTpl(t)}><Copy className="h-4 w-4" /></button>
-                    {t.deletable && <button className="btn-ghost px-2 py-1" title="Rename" onClick={() => setRenameTpl(t)}><Pencil className="h-4 w-4" /></button>}
+                    <button className="btn-ghost px-2 py-1 disabled:opacity-40" {...gated(blocked, "projects", "Duplicate into an editable copy")} onClick={() => duplicateTpl(t)}><Copy className="h-4 w-4" /></button>
+                    {t.deletable && <button className="btn-ghost px-2 py-1 disabled:opacity-40" {...gated(blocked, "projects", "Rename")} onClick={() => setRenameTpl(t)}><Pencil className="h-4 w-4" /></button>}
                     {t.deletable && <a className="btn-ghost px-2 py-1" title="Download as .zip" href={api.templateDownloadUrl(t.id)}><Download className="h-4 w-4" /></a>}
-                    {t.deletable && <button className="btn-ghost px-2 py-1 text-danger" title="Delete" onClick={() => deleteTpl(t)}><Trash2 className="h-4 w-4" /></button>}
+                    {t.deletable && <button className="btn-ghost px-2 py-1 text-danger disabled:opacity-40" {...gated(blocked, "projects", "Delete")} onClick={() => deleteTpl(t)}><Trash2 className="h-4 w-4" /></button>}
                   </div>
                 </div>
               ))}
@@ -137,11 +141,11 @@ export function Templates() {
                   <div className="text-[11px] text-muted mt-0.5 font-mono">service: {b.service}</div>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
-                  <button className="btn-ghost px-2 py-1" title={b.deletable ? "Edit" : "View"} onClick={() => setOpenBlock(b)}>
-                    {b.deletable ? <Pencil className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  <button className="btn-ghost px-2 py-1" title={b.deletable && !blocked ? "Edit" : "View"} onClick={() => setOpenBlock(b)}>
+                    {b.deletable && !blocked ? <Pencil className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                   </button>
-                  <button className="btn-ghost px-2 py-1" title="Duplicate into an editable copy" onClick={() => duplicateBlock(b)}><Copy className="h-4 w-4" /></button>
-                  {b.deletable && <button className="btn-ghost px-2 py-1 text-danger" title="Delete" onClick={() => deleteBlock(b)}><Trash2 className="h-4 w-4" /></button>}
+                  <button className="btn-ghost px-2 py-1 disabled:opacity-40" {...gated(blocked, "projects", "Duplicate into an editable copy")} onClick={() => duplicateBlock(b)}><Copy className="h-4 w-4" /></button>
+                  {b.deletable && <button className="btn-ghost px-2 py-1 text-danger disabled:opacity-40" {...gated(blocked, "projects", "Delete")} onClick={() => deleteBlock(b)}><Trash2 className="h-4 w-4" /></button>}
                 </div>
               </div>
             ))}
@@ -163,11 +167,11 @@ export function Templates() {
                   <div className="text-xs text-muted truncate">{f.description || "—"}</div>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
-                  <button className="btn-ghost px-2 py-1" title={f.deletable ? "Edit" : "View"} onClick={() => setOpenFrag(f)}>
-                    {f.deletable ? <Pencil className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  <button className="btn-ghost px-2 py-1" title={f.deletable && !blocked ? "Edit" : "View"} onClick={() => setOpenFrag(f)}>
+                    {f.deletable && !blocked ? <Pencil className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                   </button>
-                  <button className="btn-ghost px-2 py-1" title="Duplicate into an editable copy" onClick={() => duplicateFrag(f)}><Copy className="h-4 w-4" /></button>
-                  {f.deletable && <button className="btn-ghost px-2 py-1 text-danger" title="Delete" onClick={() => deleteFrag(f)}><Trash2 className="h-4 w-4" /></button>}
+                  <button className="btn-ghost px-2 py-1 disabled:opacity-40" {...gated(blocked, "projects", "Duplicate into an editable copy")} onClick={() => duplicateFrag(f)}><Copy className="h-4 w-4" /></button>
+                  {f.deletable && <button className="btn-ghost px-2 py-1 text-danger disabled:opacity-40" {...gated(blocked, "projects", "Delete")} onClick={() => deleteFrag(f)}><Trash2 className="h-4 w-4" /></button>}
                 </div>
               </div>
             ))}
@@ -177,19 +181,21 @@ export function Templates() {
         )}
       </div>
 
-      {openTpl && <TemplateFilesModal template={openTpl} onClose={() => setOpenTpl(null)} />}
+      {openTpl && <TemplateFilesModal template={openTpl} viewOnly={blocked} onClose={() => setOpenTpl(null)} />}
       {renameTpl && <RenameTemplateModal template={renameTpl} onClose={() => setRenameTpl(null)} onSaved={() => { setRenameTpl(null); load(); }} />}
-      {openBlock && <BlockModal block={openBlock} onClose={() => setOpenBlock(null)} onSaved={() => { setOpenBlock(null); load(); }} />}
-      {openFrag && <FragmentModal fragment={openFrag} onClose={() => setOpenFrag(null)} onSaved={() => { setOpenFrag(null); load(); }} />}
+      {openBlock && <BlockModal block={openBlock} viewOnly={blocked} onClose={() => setOpenBlock(null)} onSaved={() => { setOpenBlock(null); load(); }} />}
+      {openFrag && <FragmentModal fragment={openFrag} viewOnly={blocked} onClose={() => setOpenFrag(null)} onSaved={() => { setOpenFrag(null); load(); }} />}
     </>
   );
 }
 
 // FragmentModal creates, edits or views a shared definition. Built-in fragments
 // open read-only; user fragments are editable; "new" starts blank.
-function FragmentModal({ fragment, onClose, onSaved }: { fragment: ComposeFragmentMeta | "new"; onClose: () => void; onSaved: () => void }) {
+// viewOnly opens a user fragment read-only too: the account can't change
+// records that apply to every host (see InstanceWide).
+function FragmentModal({ fragment, viewOnly = false, onClose, onSaved }: { fragment: ComposeFragmentMeta | "new"; viewOnly?: boolean; onClose: () => void; onSaved: () => void }) {
   const isNew = fragment === "new";
-  const readOnly = !isNew && fragment.source !== "user";
+  const readOnly = !isNew && (fragment.source !== "user" || viewOnly);
   const [name, setName] = useState(isNew ? "" : fragment.name);
   const [description, setDescription] = useState(isNew ? "" : fragment.description);
   const [content, setContent] = useState("");
@@ -236,6 +242,7 @@ function FragmentModal({ fragment, onClose, onSaved }: { fragment: ComposeFragme
               {err && <p className="text-sm text-danger">{err}</p>}
             </div>
             <div className="flex justify-end gap-2 p-4 border-t border-border">
+              {viewOnly && fragment !== "new" && fragment.source === "user" && <span className="text-xs text-muted mr-auto self-center" role="note">{instanceWideReason("projects")}</span>}
               <button type="button" className="btn-ghost px-3 py-1.5 text-sm" onClick={onClose}>{readOnly ? "Close" : "Cancel"}</button>
               {!readOnly && (
                 <button type="button" className="btn-primary px-3 py-1.5 text-sm disabled:opacity-40" disabled={busy} onClick={save}>
@@ -289,9 +296,9 @@ function RenameTemplateModal({ template, onClose, onSaved }: { template: Project
 
 // BlockModal creates, edits or views a service block. Built-in blocks open
 // read-only; user blocks are editable; "new" starts a blank block.
-function BlockModal({ block, onClose, onSaved }: { block: ServiceBlockMeta | "new"; onClose: () => void; onSaved: () => void }) {
+function BlockModal({ block, viewOnly = false, onClose, onSaved }: { block: ServiceBlockMeta | "new"; viewOnly?: boolean; onClose: () => void; onSaved: () => void }) {
   const isNew = block === "new";
-  const readOnly = !isNew && block.source !== "user";
+  const readOnly = !isNew && (block.source !== "user" || viewOnly);
   const [name, setName] = useState(isNew ? "" : block.name);
   const [service, setService] = useState("");
   const [description, setDescription] = useState(isNew ? "" : block.description);
@@ -345,6 +352,7 @@ function BlockModal({ block, onClose, onSaved }: { block: ServiceBlockMeta | "ne
               {err && <p className="text-sm text-danger">{err}</p>}
             </div>
             <div className="flex justify-end gap-2 p-4 border-t border-border">
+              {viewOnly && block !== "new" && block.source === "user" && <span className="text-xs text-muted mr-auto self-center" role="note">{instanceWideReason("projects")}</span>}
               <button type="button" className="btn-ghost px-3 py-1.5 text-sm" onClick={onClose}>{readOnly ? "Close" : "Cancel"}</button>
               {!readOnly && (
                 <button type="button" className="btn-primary px-3 py-1.5 text-sm disabled:opacity-40" disabled={busy} onClick={save}>
@@ -373,11 +381,15 @@ function downloadText(name: string, content: string) {
 // are editable (save/add/delete/upload); built-ins open read-only. It reuses the
 // project editor's file tree but has no compose/deploy tooling — a preset is just
 // a snapshot, validated when a project is created from it.
-function TemplateFilesModal({ template, onClose }: { template: ProjectTemplateMeta; onClose: () => void }) {
-  const readOnly = template.source !== "user";
+export function TemplateFilesModal({ template, viewOnly = false, onClose }: { template: ProjectTemplateMeta; viewOnly?: boolean; onClose: () => void }) {
+  const readOnly = template.source !== "user" || viewOnly;
   const [files, setFiles] = useState<ProjectFile[] | null>(null);
   const [active, setActive] = useState("");
   const [draft, setDraft] = useState("");
+  // Set by every keystroke in the editor; cleared when a save starts and when a
+  // file is opened. Read by the reload after a save (#398).
+  const typedSinceSave = useRef(false);
+  const onEdit = (v: string) => { typedSinceSave.current = true; setDraft(v); };
   const [busy, setBusy] = useState("");
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(new Set());
   const [currentDir, setCurrentDir] = useState("");
@@ -386,7 +398,9 @@ function TemplateFilesModal({ template, onClose }: { template: ProjectTemplateMe
 
   const dirOf = (path: string) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
 
-  const loadFiles = useCallback((select?: string) => {
+  // afterSave: see ProjectEditor's loadFiles — a reload after a save keeps
+  // text typed while the save was in flight (#398).
+  const loadFiles = useCallback((select?: string, afterSave?: { name: string }) => {
     const p = readOnly
       ? api.projectTemplate(template.id).then((d) => d.files.map((f): ProjectFile => ({ name: f.path, content: f.content, size: f.content.length, isDir: false })))
       : api.templateFiles(template.id);
@@ -395,7 +409,17 @@ function TemplateFilesModal({ template, onClose }: { template: ProjectTemplateMe
       setActive((cur) => {
         const want = select ?? cur;
         const pick = fs.find((f) => !f.isDir && f.name === want) ?? fs.find((f) => f.name === "compose.yml") ?? fs.find((f) => !f.isDir);
-        if (pick) setDraft(pick.content ?? "");
+        // After a save, the open file may be gone (deleted in another tab):
+        // what was typed into it since the save started stays, under its own
+        // name, as an unsaved new file (the next Save recreates it); with
+        // nothing typed the fallback file opens with its own content — never
+        // with the vanished file's text, which Save would write over it.
+        const fellBack = !!afterSave && pick?.name !== cur;
+        if (fellBack && cur !== "" && typedSinceSave.current) return cur;
+        if (pick) {
+          if (!afterSave || fellBack) setDraft(pick.content ?? "");
+          else if (pick.name === afterSave.name && !typedSinceSave.current) setDraft(pick.content ?? "");
+        }
         return pick?.name ?? "";
       });
       return fs;
@@ -403,9 +427,11 @@ function TemplateFilesModal({ template, onClose }: { template: ProjectTemplateMe
   }, [template.id, readOnly]);
   useEffect(() => { loadFiles(); }, [loadFiles]);
 
-  const original = files?.find((f) => f.name === active)?.content ?? "";
-  const dirty = !readOnly && files != null && active !== "" && draft !== original;
+  // A file missing from the list (it vanished during a save, and what was typed
+  // into it is kept) is unsaved whatever the draft holds, empty included.
   const activeFile = files?.find((f) => f.name === active);
+  const original = activeFile?.content ?? "";
+  const dirty = !readOnly && files != null && active !== "" && (!activeFile || draft !== original);
 
   const toggleDir = (path: string) => setCollapsedDirs((s) => { const n = new Set(s); n.has(path) ? n.delete(path) : n.add(path); return n; });
   const enterDir = (path: string) => {
@@ -418,12 +444,19 @@ function TemplateFilesModal({ template, onClose }: { template: ProjectTemplateMe
     if (dirty && !(await dialogs.confirm({ title: "Discard unsaved changes?", message: "This file has unsaved edits.", danger: true, confirmLabel: "Discard" }))) return;
     setActive(name);
     setCurrentDir(dirOf(name));
+    typedSinceSave.current = false;
     setDraft(files?.find((x) => x.name === name)?.content ?? "");
   };
 
   const save = async () => {
     setBusy("save");
-    try { await api.writeTemplateFile(template.id, active, draft); loadFiles(active); }
+    // Nothing typed into the open file since this point means the reload may
+    // show the server's copy; anything typed (even back to the original text)
+    // is kept. Opening a file clears it too: its text then came from the list,
+    // not from the keyboard.
+    typedSinceSave.current = false;
+    const name = active, text = draft;
+    try { await api.writeTemplateFile(template.id, name, text); await loadFiles(undefined, { name }); }
     catch (e) { dialogs.alert({ title: "Save failed", message: e instanceof Error ? e.message : "unknown error" }); }
     finally { setBusy(""); }
   };
@@ -474,7 +507,7 @@ function TemplateFilesModal({ template, onClose }: { template: ProjectTemplateMe
           <LayoutTemplate className="h-4 w-4 text-accent shrink-0" />
           <div className="min-w-0">
             <div className="font-medium truncate flex items-center gap-2">{template.name} {sourceBadge(template.source)}</div>
-            <div className="text-xs text-muted">{readOnly ? "Read-only built-in preset" : "Editing template files"}</div>
+            <div className="text-xs text-muted">{template.source !== "user" ? "Read-only built-in preset" : viewOnly ? `Read-only: ${instanceWideReason("projects")}` : "Editing template files"}</div>
           </div>
           <button className="btn-ghost px-2 h-8 ml-auto" onClick={onClose}><X className="h-4 w-4" /></button>
         </div>
@@ -529,7 +562,7 @@ function TemplateFilesModal({ template, onClose }: { template: ProjectTemplateMe
             ) : active ? (
               <div className="flex-1 min-h-0 overflow-hidden">
                 <Suspense fallback={<div className="h-full grid place-items-center text-muted"><Spinner /></div>}>
-                  <CodeEditor filename={active} value={draft} onChange={setDraft} readOnly={readOnly} />
+                  <CodeEditor filename={active} value={draft} onChange={onEdit} readOnly={readOnly} />
                 </Suspense>
               </div>
             ) : (

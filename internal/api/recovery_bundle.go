@@ -101,6 +101,11 @@ type recoveryHost struct {
 	HostKey    string `json:"hostKey,omitempty"`
 	AlertEmail string `json:"alertEmail,omitempty"`
 	Disabled   bool   `json:"disabled"`
+	// Quarantine carries store.Host.Quarantine, so a host that must not be
+	// dialled isn't restored as one that is. Bundles from before it existed
+	// have no field: no quarantine.
+	Quarantine     string `json:"quarantine,omitempty"`
+	QuarantineCode string `json:"quarantineCode,omitempty"`
 }
 
 // recoveryRegistry is one exported registry credential. Password is blank

@@ -7,6 +7,7 @@ import clsx from "clsx";
 import { Tabs } from "../components/Tabs";
 import { EmptyState, Spinner } from "../components/ui";
 import { useDialogs } from "../components/Dialog";
+import { errorMessage } from "../lib/errors";
 
 // MCP Admin — a fleet-wide view of every user's MCP credentials. Unlike the
 // self-service "MCP Access" page (each user sees only their own tokens/
@@ -35,7 +36,11 @@ export function MCPAdmin({ embedded = false }: { embedded?: boolean } = {}) {
       danger: true,
       confirmLabel: "Revoke",
     }))) return;
-    await api.mcpAdminRevokeToken(t.id);
+    try {
+      await api.mcpAdminRevokeToken(t.id);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not revoke the token", message: errorMessage(e) });
+    }
     load();
   };
 
@@ -46,7 +51,11 @@ export function MCPAdmin({ embedded = false }: { embedded?: boolean } = {}) {
       danger: true,
       confirmLabel: "Remove",
     }))) return;
-    await api.mcpAdminDeleteOAuthClient(c.id);
+    try {
+      await api.mcpAdminDeleteOAuthClient(c.id);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not remove the client", message: errorMessage(e) });
+    }
     load();
   };
 
@@ -57,7 +66,11 @@ export function MCPAdmin({ embedded = false }: { embedded?: boolean } = {}) {
       danger: true,
       confirmLabel: "Revoke",
     }))) return;
-    await api.mcpAdminRevokeSession(sess.id);
+    try {
+      await api.mcpAdminRevokeSession(sess.id);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not revoke the session", message: errorMessage(e) });
+    }
     load();
   };
 

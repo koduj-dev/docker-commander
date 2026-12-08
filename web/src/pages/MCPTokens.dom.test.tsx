@@ -132,3 +132,18 @@ describe("MCPTokens — Sessions tab", () => {
     expect(revokeMcpSession).not.toHaveBeenCalled();
   });
 });
+
+// A revoke that failed used to look like one that worked (#391): the admin
+// believed the credential was gone when it wasn't.
+describe("MCPTokens — a failed revoke", () => {
+  it("says so, with the server's reason", async () => {
+    revokeMcpSession.mockRejectedValueOnce(new Error("database is locked"));
+    await clickByText("Sessions");
+    await act(async () => sessionRevokeButton().click());
+    const confirm = buttons().find((b) => b.textContent === "Revoke" && !b.title);
+    if (!confirm) throw new Error("confirm dialog button not found");
+    await act(async () => confirm.click());
+    expect(container.textContent).toContain("Could not revoke the session");
+    expect(container.textContent).toContain("database is locked");
+  });
+});

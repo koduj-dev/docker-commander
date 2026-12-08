@@ -45,7 +45,18 @@ func exportBundle(t *testing.T, srv *Server) alertRuleBundle {
 func importBundle(t *testing.T, srv *Server, body string) (*httptest.ResponseRecorder, map[string]any) {
 	t.Helper()
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest("POST", "/api/alert-rules/import", bytes.NewBufferString(body))
+	// Importing rules is a change on every host, so it needs an identity that
+	// may write alerts everywhere; an admin, as in practice.
+	admin, err := srv.store.UserByUsername(context.Background(), "importer")
+	if err != nil {
+		id, cerr := srv.store.CreateUser(context.Background(), &store.User{Username: "importer", Role: "admin"})
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		admin = &store.User{ID: id}
+	}
+	r := httptest.NewRequest("POST", "/api/alert-rules/import", bytes.NewBufferString(body)).
+		WithContext(ctxAs(admin.ID, "admin"))
 	srv.handleImportAlertRules(w, r)
 	var resp map[string]any
 	_ = json.Unmarshal(w.Body.Bytes(), &resp)

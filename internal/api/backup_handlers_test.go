@@ -412,3 +412,18 @@ func TestBackupJobs_RunNowSurvivesRequestCancellation(t *testing.T) {
 		t.Errorf("the run's outcome must still be recorded despite the cancelled request context, got %+v", runs)
 	}
 }
+
+// #399: PUT of a missing backup job is a 404, not a success.
+func TestBackupJobs_UpdateMissingIs404(t *testing.T) {
+	srv, admin := newBackupJobsServer(t)
+	body := `{"name":"x","scope":"volume","volumeName":"data","hostId":1,
+		"image":"restic/restic","command":"restic backup /data","intervalMinutes":60,
+		"env":{"RESTIC_PASSWORD":"pw"}}`
+	r := httptest.NewRequest("PUT", "/api/backup-jobs/999999", strings.NewReader(body)).WithContext(ctxAsNamed(admin, "admin", "admin"))
+	r = withURLParam(r, "id", "999999")
+	w := httptest.NewRecorder()
+	srv.handleUpdateBackupJob(w, r)
+	if w.Code != 404 {
+		t.Fatalf("status = %d, want 404: %s", w.Code, w.Body.String())
+	}
+}

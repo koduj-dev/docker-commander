@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 
@@ -28,6 +29,12 @@ type Manager struct {
 	// to ports on the remote host.
 	clients  map[int64]*client.Client
 	sshConns map[int64]*ssh.Client
+	// closers holds what a cached client owns beyond itself — the SSH
+	// connection of an ssh host's tunnel — closed whenever the client is.
+	closers map[int64]io.Closer
+	// gen counts Disconnects per host. A dial started before one (a host edit
+	// or delete) may be aimed at the old address and must not be cached.
+	gen map[int64]uint64
 
 	// diskCache holds the expensive `system df -v` report per host (see DiskReport).
 	diskCache *diskReportCache
@@ -36,7 +43,10 @@ type Manager struct {
 	// bookkeeping — caching, eviction, and not holding the lock across a dial —
 	// can be tested without a daemon or an SSH server. Production always uses
 	// buildClient.
-	newClient func(*store.Host) (*client.Client, error)
+	newClient func(*store.Host) (*client.Client, io.Closer, error)
+
+	// dialSSH opens the prober's own SSH connection; swappable for tests.
+	dialSSH func(*store.Host) (*ssh.Client, error)
 }
 
 // NewManager returns a manager that resolves hosts from the store.
@@ -45,8 +55,11 @@ func NewManager(s *store.Store) *Manager {
 		store:     s,
 		clients:   make(map[int64]*client.Client),
 		sshConns:  make(map[int64]*ssh.Client),
+		closers:   make(map[int64]io.Closer),
+		gen:       make(map[int64]uint64),
 		diskCache: newDiskReportCache(),
 		newClient: buildClient,
+		dialSSH:   dialSSH,
 	}
 }
 
@@ -68,6 +81,9 @@ func (m *Manager) Client(ctx context.Context, hostID int64) (*client.Client, err
 		m.mu.Unlock()
 		return c, nil
 	}
+	// Taken before the host row is read: a config change (Disconnect) after it
+	// marks this build stale, one before it is already in the row we read.
+	gen := m.gen[hostID]
 	m.mu.Unlock()
 
 	// Built OUTSIDE the lock. For an ssh host buildClient dials synchronously,
@@ -79,7 +95,10 @@ func (m *Manager) Client(ctx context.Context, hostID int64) (*client.Client, err
 	if err != nil {
 		return nil, err
 	}
-	c, err := m.newClient(h)
+	if err := refuseQuarantined(h); err != nil {
+		return nil, err
+	}
+	c, closer, err := m.newClient(h)
 	if err != nil {
 		return nil, err
 	}
@@ -87,30 +106,61 @@ func (m *Manager) Client(ctx context.Context, hostID int64) (*client.Client, err
 	// Two callers can race here; keep the first one cached so a single client is
 	// shared, and close the loser rather than leaking its connection.
 	m.mu.Lock()
+	if m.gen[hostID] != gen {
+		// The host was edited, re-trusted or deleted while we dialled: this
+		// client may point at the old address or trust the old key. Build again
+		// from the current row instead of caching it.
+		m.mu.Unlock()
+		closeClient(c, closer)
+		return m.Client(ctx, hostID)
+	}
 	defer m.mu.Unlock()
 	if existing, ok := m.clients[hostID]; ok {
-		_ = c.Close()
+		closeClient(c, closer)
 		return existing, nil
 	}
 	m.clients[hostID] = c
+	if closer != nil {
+		m.closers[hostID] = closer
+	}
 	return c, nil
 }
 
-// defaultHostID returns the local host's ID, falling back to the first host.
+// ErrHostQuarantined refuses any connection to a host whose stored settings are
+// known not to reach its daemon safely (store.Host.Quarantine) — for example a
+// converted local row that relied on TLS from the environment, which as a tcp
+// host would be dialled in plain HTTP.
+var ErrHostQuarantined = errors.New("this host is quarantined")
+
+func refuseQuarantined(h *store.Host) error {
+	if h != nil && h.Quarantine != "" {
+		return fmt.Errorf("%w: %s", ErrHostQuarantined, h.Quarantine)
+	}
+	return nil
+}
+
+// ErrNoLocalHost is returned for host 0 when the store has no local host row
+// (an admin deleted it; it is recreated on the next start).
+var ErrNoLocalHost = errors.New("no local Docker host is configured (it was removed; restart Docker Commander to recreate it, or pick a host)")
+
+// defaultHostID returns the local host's ID — host 0 means the local daemon and
+// nothing else.
+//
+// It used to fall back to the first host row when no local row existed. But
+// host 0 is in every scope: RBAC (Grant.HasHost) and MCP token narrowing both
+// treat it as "local, always allowed". So after an admin deleted the local row,
+// any caller scoped to one host could reach whichever remote host happened to be
+// first just by omitting the host (GHSA-9cp3-6qrv-wpvq). Failing is the only
+// answer that keeps "0 is local" true for every check that relies on it.
+//
+// The same row LocalHostID names (lowest id), so every component agrees on
+// which row host 0 is even if an old database holds a stray second local row.
 func (m *Manager) defaultHostID(ctx context.Context) (int64, error) {
-	hosts, err := m.store.ListHosts(ctx)
-	if err != nil {
-		return 0, err
+	id, err := m.store.LocalHostID(ctx)
+	if errors.Is(err, store.ErrNotFound) {
+		return 0, ErrNoLocalHost
 	}
-	for _, h := range hosts {
-		if h.Kind == "local" {
-			return h.ID, nil
-		}
-	}
-	if len(hosts) > 0 {
-		return hosts[0].ID, nil
-	}
-	return 0, store.ErrNotFound
+	return id, err
 }
 
 // ProbeHostKey connects to an SSH host and returns its presented public key
@@ -128,14 +178,35 @@ func (m *Manager) ProbeHostKey(ctx context.Context, hostID int64) (keyLine, fing
 	return probeSSHHostKey(h)
 }
 
-// Disconnect drops the cached client for a host (e.g. after it is deleted or
-// reconfigured), so the next use reconnects with fresh settings.
+// Disconnect drops the cached client for a host after its configuration
+// changed (edited, deleted, re-trusted), so the next use reconnects with fresh
+// settings — and a dial already in flight with the old settings is not cached.
 func (m *Manager) Disconnect(hostID int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.gen[hostID]++
+	m.dropLocked(hostID)
+}
+
+// evictClient drops the cached client for a host whose connection looks dead
+// (the health check's Ping failed on cli), and only while that is still cli.
+// Unlike Disconnect the settings are unchanged, so a dial in flight is still
+// good: on a flapping host, invalidating it would fail every in-flight SSH
+// dial with "host changed".
+func (m *Manager) evictClient(hostID int64, cli *client.Client) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.clients[hostID] != cli {
+		return
+	}
+	m.dropLocked(hostID)
+}
+
+func (m *Manager) dropLocked(hostID int64) {
 	if c, ok := m.clients[hostID]; ok {
-		_ = c.Close()
+		closeClient(c, m.closers[hostID])
 		delete(m.clients, hostID)
+		delete(m.closers, hostID)
 	}
 	if c, ok := m.sshConns[hostID]; ok {
 		_ = c.Close()
@@ -147,18 +218,36 @@ func (m *Manager) Disconnect(hostID int64) {
 func (m *Manager) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, c := range m.clients {
-		_ = c.Close()
+	for id, c := range m.clients {
+		closeClient(c, m.closers[id])
 	}
 	for _, c := range m.sshConns {
 		_ = c.Close()
 	}
 	m.clients = make(map[int64]*client.Client)
 	m.sshConns = make(map[int64]*ssh.Client)
+	m.closers = make(map[int64]io.Closer)
 }
 
-// buildClient constructs a Docker client appropriate for the host kind.
-func buildClient(h *store.Host) (*client.Client, error) {
+// closeClient closes a Docker client and whatever it owns.
+func closeClient(c *client.Client, owned io.Closer) {
+	_ = c.Close()
+	if owned != nil {
+		_ = owned.Close()
+	}
+}
+
+// buildClient constructs a Docker client appropriate for the host kind, plus
+// anything it owns that its Close doesn't release (see buildSSHClient).
+func buildClient(h *store.Host) (*client.Client, io.Closer, error) {
+	if h.Kind == "ssh" {
+		return buildSSHClient(h)
+	}
+	c, err := buildPlainClient(h)
+	return c, nil, err
+}
+
+func buildPlainClient(h *store.Host) (*client.Client, error) {
 	// API-version negotiation is the SDK's default, so no option for it.
 	var opts []client.Opt
 
@@ -166,10 +255,14 @@ func buildClient(h *store.Host) (*client.Client, error) {
 	case "local", "":
 		// FromEnv honours DOCKER_HOST/DOCKER_CERT_PATH and otherwise falls
 		// back to the OS default socket (unix socket / windows named pipe).
+		//
+		// A local row's Address is deliberately ignored. Host 0 and the
+		// local row are in every scope, so an address here would let whoever
+		// wrote the row point everyone's unnamed-host requests at their own
+		// daemon (GHSA-9cp3-6qrv-wpvq). Only the operator's own environment
+		// decides where "local" is. Extra old local rows with an address are
+		// converted to tcp hosts at startup (store.MigrateStrayLocalHosts).
 		opts = append(opts, client.FromEnv)
-		if h.Address != "" {
-			opts = append(opts, client.WithHost(h.Address))
-		}
 
 	case "tcp":
 		if h.Address == "" {
@@ -183,9 +276,6 @@ func buildClient(h *store.Host) (*client.Client, error) {
 			}
 			opts = append(opts, client.WithHTTPClient(httpClient))
 		}
-
-	case "ssh":
-		return buildSSHClient(h)
 
 	default:
 		return nil, fmt.Errorf("unknown host kind %q", h.Kind)

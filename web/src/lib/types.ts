@@ -151,10 +151,22 @@ export interface Host {
   name: string;
   kind: string; // local | tcp | ssh
   address: string;
+  /** The shown address is redacted (a user and password, a query left out): not the stored one. */
+  addressRedacted?: boolean;
   alertEmail?: string;
   disabled?: boolean;
   reachable?: boolean; // monitor's live view; false = daemon unreachable
   unreachableSince?: string; // RFC3339, present only while unreachable
+  /** Set when the host is quarantined: the reason nothing connects to it until an admin fixes its connection settings. */
+  quarantine?: string;
+}
+
+/** A connection edit of a tcp host (admin only). An omitted field is left unchanged. */
+export interface HostConnectionEdit {
+  address?: string;
+  tlsCa?: string;
+  tlsCert?: string;
+  tlsKey?: string;
 }
 
 export interface PortSpec {
@@ -1094,6 +1106,10 @@ export interface EffectiveGrant {
   /** False when the grant only reaches `hosts` (plus the always-in-scope local daemon). */
   allHosts?: boolean;
   hosts?: number[] | null;
+  /** Where `write` applies: every host the grant reaches... */
+  writeAllHosts?: boolean;
+  /** ...or only these (plus the local daemon, which is never listed). */
+  writeHosts?: number[] | null;
 }
 
 /** The signed-in account's own permissions, for the profile page. */

@@ -83,12 +83,11 @@ func (p *Proxy) resolveBackend(ctx context.Context, m store.DomainMapping) (back
 	// where the socket is local but the network namespace may not be.
 	//
 	// The local host is resolved to its OWN id here instead of passing 0 to
-	// the Manager: hostID<=0 means "the local host, or — if that row is gone
-	// — whichever host happens to be first" (Manager.defaultHostID), and the
-	// host API lets an admin delete the local row. A local project would then
-	// be resolved against a remote daemon, breaking this phase's local-only
-	// boundary; the DaemonHost check below would usually still catch it, but
-	// that is a side effect, not the boundary. Fail closed instead.
+	// the Manager. Host 0 used to fall back to whichever host was first when
+	// the local row was gone (the host API lets an admin delete it); the
+	// Manager now refuses instead (GHSA-9cp3-6qrv-wpvq), but this boundary
+	// stays explicit rather than relying on that: a local project must never
+	// be resolved against a remote daemon. Fail closed.
 	localID, err := p.localHostID(ctx)
 	if err != nil {
 		return backend{}, err

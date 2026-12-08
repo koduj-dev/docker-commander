@@ -36,3 +36,15 @@ export function hostParam(sep: "?" | "&" = "?"): string {
 export function hostIdOrZero(): number {
   return hostId ?? 0;
 }
+
+// clearHostSelection forgets the chosen host, at sign-out and when the session
+// ends (clearUserState): the next person to sign in on this browser must not
+// start on a host id they may not even be allowed to see.
+export function clearHostSelection() {
+  hostId = null;
+  try {
+    localStorage.removeItem(KEY);
+  } catch {
+    /* ignore */
+  }
+}

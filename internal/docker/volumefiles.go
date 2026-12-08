@@ -2,11 +2,13 @@ package docker
 
 import (
 	"context"
+	"errors"
 	"io"
 	"path"
 	"strings"
 	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
@@ -22,6 +24,10 @@ const (
 	volfsMount = "/data"
 	volfsTTL   = 2 * time.Hour // reap helpers older than this
 )
+
+// ErrVolumeNotFound is returned by the volume file operations for a volume that
+// doesn't exist on the host. They never create one.
+var ErrVolumeNotFound = errors.New("volume not found")
 
 // volumeHelper ensures a running helper container for a volume and returns its
 // ID, creating it (and pulling busybox) on first use. Stale helpers are reaped.
@@ -49,6 +55,18 @@ func (m *Manager) volumeHelper(ctx context.Context, hostID int64, volume string)
 		_, _ = cli.ContainerRemove(ctx, c.ID, client.ContainerRemoveOptions{Force: true})
 	}
 
+	// A TypeVolume mount of a name that doesn't exist makes Docker CREATE that
+	// volume, silently. Browsing is a read (a Viewer may do it), so without this
+	// any read-only account could create persistent volumes on a host by asking
+	// to list one (GHSA-7jmp-rrpg-9372). Checked here, before the helper is
+	// created, so every volume file operation — not only the listing — refuses a
+	// missing volume. An existing helper above already proves the volume exists.
+	if _, err := cli.VolumeInspect(ctx, volume, client.VolumeInspectOptions{}); err != nil {
+		if cerrdefs.IsNotFound(err) {
+			return "", ErrVolumeNotFound
+		}
+		return "", err
+	}
 	if err := ensureHelperImage(ctx, cli, volfsImage); err != nil {
 		return "", err
 	}

@@ -23,13 +23,14 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Dev {
 		opts.InsecureSkipVerify = true
 	}
-	conn, err := websocket.Accept(w, r, opts)
+	conn, sessCtx, stopWatch, err := s.acceptWS(w, r, opts)
 	if err != nil {
 		return
 	}
 	defer conn.CloseNow()
+	defer stopWatch()
 
-	ctx, cancel := context.WithCancel(r.Context())
+	ctx, cancel := context.WithCancel(sessCtx)
 	defer cancel()
 
 	// Stop streaming if the browser closes the socket.

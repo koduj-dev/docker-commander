@@ -11,6 +11,7 @@ import { EmptyState, Spinner } from "../components/ui";
 import { useDialogs } from "../components/Dialog";
 import { SECTION_LABELS, sectionLabel } from "../lib/sections";
 import { BASE_PATH } from "../lib/base";
+import { errorMessage } from "../lib/errors";
 
 // Canonical section list (keys mirror the backend's store.Sections). Admins may
 // scope a token to any of these; other users only to their own sections.
@@ -40,7 +41,11 @@ export function MCPTokens() {
       danger: true,
       confirmLabel: "Revoke",
     }))) return;
-    await api.deleteMcpToken(t.id);
+    try {
+      await api.deleteMcpToken(t.id);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not revoke the token", message: errorMessage(e) });
+    }
     load();
   };
 
@@ -51,7 +56,11 @@ export function MCPTokens() {
       danger: true,
       confirmLabel: "Revoke",
     }))) return;
-    await api.revokeMcpSession(sess.id);
+    try {
+      await api.revokeMcpSession(sess.id);
+    } catch (e) {
+      await dialogs.alert({ title: "Could not revoke the session", message: errorMessage(e) });
+    }
     load();
   };
 

@@ -1,6 +1,8 @@
+/** @vitest-environment happy-dom */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { alertPulseSnapshot, pollAlertsOnce, resetAlertStream } from "./alertStream";
 import { clearUserState } from "./session";
+import { getHostId, setHostId } from "./host";
 
 const alerts = vi.hoisted(() => vi.fn());
 vi.mock("./api", () => ({ api: { alerts } }));
@@ -81,5 +83,17 @@ describe("clearUserState", () => {
     clearUserState();
     expect(clearScans).toHaveBeenCalled();
     expect(resetAccessCache).toHaveBeenCalled();
+  });
+});
+
+// The chosen host is per person: the next user on this browser must not start
+// on the previous user's host id (it may be one they can't see).
+describe("host selection", () => {
+  it("is forgotten, in memory and in localStorage", () => {
+    setHostId(7);
+    expect(localStorage.getItem("dc.host")).toBe("7");
+    clearUserState();
+    expect(getHostId()).toBeNull();
+    expect(localStorage.getItem("dc.host")).toBeNull();
   });
 });

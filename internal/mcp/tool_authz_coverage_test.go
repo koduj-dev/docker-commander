@@ -38,7 +38,7 @@ func newDenyAllServer(t *testing.T) (*httptest.Server, *store.Store, int64) {
 		t.Fatalf("store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	if _, err := st.CreateHost(context.Background(), &store.Host{Name: "local", Kind: "local"}); err != nil {
+	if err := st.EnsureLocalHost(context.Background()); err != nil {
 		t.Fatalf("seed host: %v", err)
 	}
 	uid, err := st.CreateUser(context.Background(), &store.User{
@@ -121,7 +121,7 @@ func TestEveryToolRespectsTokenScope(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	ctx0 := context.Background()
-	if _, err := st.CreateHost(ctx0, &store.Host{Name: "local", Kind: "local"}); err != nil {
+	if err := st.EnsureLocalHost(ctx0); err != nil {
 		t.Fatal(err)
 	}
 	uid, err := st.CreateUser(ctx0, &store.User{

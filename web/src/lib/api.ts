@@ -2,6 +2,7 @@
 // just send credentials and never touch the token in JS.
 
 import { withBase, wsUrl } from "./base";
+import { noteResponse, requestStarted } from "./unauthorized";
 
 import type {
   Session,
@@ -30,6 +31,7 @@ import type {
   ScanResponse,
   IgnoredCVE,
   Host,
+  HostConnectionEdit,
   ImageSummary,
   ImageSearchResult,
   NetworkSummary,
@@ -96,8 +98,13 @@ export class ApiError extends Error {
 }
 
 // apiFetch is fetch for a root-relative API path, under the UI's path prefix.
-function apiFetch(path: string, init?: RequestInit): Promise<Response> {
-  return fetch(withBase(path), init);
+// Every response passes noteResponse, so a lost session (401) sends the app back
+// to the sign-in screen whichever call noticed it first (#394).
+async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
+  const started = requestStarted();
+  const res = await fetch(withBase(path), init);
+  noteResponse(path, res.status, started);
+  return res;
 }
 
 async function req<T>(
@@ -363,6 +370,10 @@ export const api = {
     req<{ ok: boolean }>("PATCH", `/api/hosts/${id}`, { alertEmail }),
   setHostDisabled: (id: number, disabled: boolean) =>
     req<{ ok: boolean }>("PATCH", `/api/hosts/${id}`, { disabled }),
+  // quarantine is the reason still in force after the edit ("" when none);
+  // lifted says whether this edit lifted one.
+  updateHostConnection: (id: number, edit: HostConnectionEdit) =>
+    req<{ ok: boolean; quarantine?: string; lifted?: boolean }>("PATCH", `/api/hosts/${id}`, edit),
   testHost: (id: number) =>
     req<{
       ok: boolean;

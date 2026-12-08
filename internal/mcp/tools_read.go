@@ -8,6 +8,7 @@ import (
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/koduj-dev/docker-commander/internal/docker"
+	"github.com/koduj-dev/docker-commander/internal/store"
 )
 
 // registerReadTools installs the read-only allowlist. Every tool is gated by a
@@ -112,7 +113,8 @@ type listHostsOut struct {
 }
 
 func (h *handler) listHosts(ctx context.Context, req *mcpsdk.CallToolRequest, _ struct{}) (*mcpsdk.CallToolResult, listHostsOut, error) {
-	if _, err := h.authorize(ctx, req, "hosts", false, 0); err != nil {
+	p, err := h.authorize(ctx, req, "hosts", false, 0)
+	if err != nil {
 		return nil, listHostsOut{}, err
 	}
 	hosts, err := h.deps.Store.ListHosts(ctx)
@@ -121,8 +123,23 @@ func (h *handler) listHosts(ctx context.Context, req *mcpsdk.CallToolRequest, _ 
 	}
 	out := listHostsOut{Hosts: []hostBrief{}}
 	for _, ho := range hosts {
+		// Only hosts the caller may see: the list carries names and addresses,
+		// and listing a host you can neither reach nor act on is the leak
+		// per-host scoping exists to prevent (GHSA-m23g-5jx3-jj3g). Both the
+		// token's narrowing and the user's own "hosts" grant must allow it;
+		// the local row is normalised to 0, which every scope includes.
+		id := h.deps.Store.NormalizeHostID(ctx, ho.ID)
+		if p.narrowed("hosts", false, id) != nil || h.deps.CheckAccess(ctx, p.user, "hosts", false, id) != nil {
+			continue
+		}
+		// A legacy address may carry a user and password; leave them out, as
+		// the REST host list does (an ssh address is user@host by design).
+		addr := ho.Address
+		if ho.Kind != "ssh" {
+			addr = store.RedactAddress(addr)
+		}
 		out.Hosts = append(out.Hosts, hostBrief{
-			ID: ho.ID, Name: ho.Name, Kind: ho.Kind, Address: ho.Address, Disabled: ho.Disabled,
+			ID: ho.ID, Name: ho.Name, Kind: ho.Kind, Address: addr, Disabled: ho.Disabled,
 		})
 	}
 	return nil, out, nil

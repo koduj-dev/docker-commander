@@ -182,7 +182,20 @@ func demuxLines(ctx context.Context, reader io.Reader, emit func(LogLine)) error
 	stdoutR, stdoutW := io.Pipe()
 	stderrR, stderrW := io.Pipe()
 	go func() {
-		_, err := stdcopy.StdCopy(stdoutW, stderrW, reader)
+		// A container with a TTY (compose `tty: true`, `docker run -t`) has no
+		// stdout/stderr split: the daemon sends its log as a raw stream, not
+		// multiplexed frames. Put through StdCopy, the first byte of the first
+		// timestamp ('2') was read as a stream id and the whole log failed with
+		// "unrecognized stream: 50" — live view, REST/MCP fetch and log alert
+		// rules alike (#388). The frame header is recognisable, so look first.
+		br := bufio.NewReader(reader)
+		head, _ := br.Peek(8)
+		var err error
+		if isMultiplexed(head) {
+			_, err = stdcopy.StdCopy(stdoutW, stderrW, br)
+		} else {
+			_, err = io.Copy(stdoutW, br) // a TTY merges both streams
+		}
 		_ = stdoutW.CloseWithError(err)
 		_ = stderrW.CloseWithError(err)
 	}()
@@ -230,6 +243,17 @@ func demuxLines(ctx context.Context, reader io.Reader, emit func(LogLine)) error
 		}
 	}
 	return firstErr
+}
+
+// isMultiplexed reports whether a log stream starts with a stdcopy frame
+// header: a stream id (0 stdin, 1 stdout, 2 stderr), three zero bytes, then the
+// payload length. A raw TTY stream with timestamps starts with the year's '2'.
+// An empty stream goes either way and yields nothing.
+func isMultiplexed(head []byte) bool {
+	if len(head) == 0 {
+		return true
+	}
+	return len(head) >= 4 && head[0] <= 2 && head[1] == 0 && head[2] == 0 && head[3] == 0
 }
 
 // splitTimestamp separates the RFC3339Nano timestamp Docker prepends (because
