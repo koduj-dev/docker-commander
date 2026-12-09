@@ -172,8 +172,9 @@ plus a test that fails without it. See
 2. Keep commits focused; write imperative, descriptive messages (what & why).
 3. Make sure `go test -short ./...`, `go vet ./...`, the `gofmt` gate and the
    frontend type-check all pass; rebuild `web/dist` if you touched the UI.
-4. Update [`docs/`](docs/) and add a [`CHANGELOG.md`](CHANGELOG.md) entry for
-   user-facing changes.
+4. For user-facing changes, describe the change on its page in [`docs/`](docs/)
+   and add a one-line [`CHANGELOG.md`](CHANGELOG.md) entry; the CHANGELOG is a
+   short list, the detail lives in the docs.
 5. Open the PR against `main` and fill in the template. CI must be green.
 
 ## License

@@ -52,7 +52,8 @@ covers installing and running it.
 - [How it's tested](testing.md) — test tiers, multi-daemon runs over TCP/SSH, what isn't covered (for developers)
 - [Gotchas](gotchas.md) — pitfalls in this codebase that cost real debugging time (for developers)
 - [Dev environment](dev-environment.md) — local setup and the services the tests expect (for developers)
-- [Changelog](../CHANGELOG.md) — what changed in each release
+- [Changelog](../CHANGELOG.md) — what changed in each release, one line per change
+- [Release details](releases/) — what each change in a release does and why
 
 ---
 
