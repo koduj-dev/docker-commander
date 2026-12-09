@@ -18,7 +18,7 @@
 - [ ] Frontend type-checks (`cd web && npx tsc --noEmit`) — if the UI changed
 - [ ] Rebuilt and committed `web/dist` — if anything under `web/src` changed
 - [ ] Added/updated tests for the change
-- [ ] Updated `docs/` and added a `CHANGELOG.md` entry for user-facing changes
+- [ ] Updated `docs/` and added a one-line `CHANGELOG.md` entry for user-facing changes
 
 ## Notes for reviewers
 

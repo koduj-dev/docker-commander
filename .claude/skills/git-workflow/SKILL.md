@@ -180,13 +180,28 @@ the issue is the lasting record of why a fix was made.
   conflict — regenerate it. If the diff doesn't touch `web/src`, leave `web/dist`
   alone.
 - **New/changed behaviour** → add tests (see the `feature-tests` skill).
-- **User-facing change** → update `docs/` and add a `CHANGELOG.md` entry.
+- **User-facing change** → describe it on its `docs/*.md` page and add a
+  one-line `CHANGELOG.md` entry (see CHANGELOG below).
 
 ## CHANGELOG
 
 - Accumulate entries under `## [Unreleased]` while developing, grouped
   **Security / Added / Changed / Fixed** (Keep a Changelog + semver).
-- **At release**: rename `## [Unreleased]` → `## [x.y.z] — YYYY-MM-DD` and add a
+- **One line per entry, as short as possible**, ending with the issue or
+  advisory (`(#123)`, `(GHSA-…)`). No explanation, rationale or behaviour
+  detail: the version's section is the GitHub release text, and a patch
+  release must not read like a book.
+- **Detail goes elsewhere.** How a feature behaves belongs on its `docs/*.md`
+  page, updated in the same PR — a CHANGELOG line never counts as documenting
+  a change. What each change does and why (upgrade notes, security detail)
+  goes into `docs/releases/x.y.z.md`, written at release time, and the
+  version's section ends with
+  `Details: [docs/releases/x.y.z.md](https://github.com/koduj-dev/docker-commander/blob/main/docs/releases/x.y.z.md)`
+  (an absolute link, so it works in the GitHub release too).
+  `scripts/release_notes_test.go` checks that page and link point at each
+  other.
+- **At release**: write `docs/releases/x.y.z.md` and the `Details:` line, rename
+  `## [Unreleased]` → `## [x.y.z] — YYYY-MM-DD` and add a
   matching link definition at the **bottom** of the file, above the previous
   one: `[x.y.z]: https://github.com/koduj-dev/docker-commander/releases/tag/vx.y.z`.
   A version header without its link def is a broken release entry.
